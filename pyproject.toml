@@ -96,7 +96,7 @@ dev = [
     "pytest-cov>=4.1.0",
     "pytest-celery>=0.0.0",
     "pytest-mock>=3.17.0",
-    "moto[dynamodb]>=5.2.4",  # AWS mocking for DynamoDB tests
+    "moto[dynamodb]>=5.2.6",  # AWS mocking for DynamoDB tests
 
     # Code quality
     "black>=26.10.1",

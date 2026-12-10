@@ -233,6 +233,83 @@ class CitusStorageBackend(PostgresStorageBackend):
         await backend.connect()
     """
 
+    # Every table and index that _initialize_schema() creates (see the
+    # PostgresStorageBackend attribute of the same name).
+    _SCHEMA_RELATIONS: tuple[str, ...] = (
+        "schema_versions",
+        "workflow_runs",
+        "idx_runs_status",
+        "idx_runs_workflow_name",
+        "idx_runs_created_at",
+        "idx_runs_created_at_run_id",
+        "idx_runs_idempotency_key",
+        "idx_runs_parent_run_id",
+        "events",
+        "idx_events_run_id_sequence",
+        "idx_events_run_id_type",
+        "steps",
+        "idx_steps_run_id",
+        "idx_steps_step_id",
+        "hooks",
+        "idx_hooks_token",
+        "idx_hooks_run_id",
+        "idx_hooks_status",
+        "schedules",
+        "idx_schedules_status",
+        "idx_schedules_next_run_time",
+        "idx_schedules_workflow_name",
+        "cancellation_flags",
+        "checkpoints",
+        "streams",
+        "signals",
+        "idx_signals_signal_id",
+        "stream_subscriptions",
+        "idx_subscriptions_status",
+        "scheduled_signals",
+        "idx_scheduled_signals_due",
+        "signal_acknowledgments",
+    )
+
+    # Every table that _distribute_tables() distributes or makes a reference table.
+    _DISTRIBUTED_TABLES: tuple[str, ...] = (
+        "workflow_runs",
+        "events",
+        "steps",
+        "hooks",
+        "cancellation_flags",
+        "schedules",
+        "schema_versions",
+        "checkpoints",
+        "streams",
+        "signals",
+        "stream_subscriptions",
+        "signal_acknowledgments",
+        "scheduled_signals",
+    )
+
+    async def _schema_is_current(self, conn: asyncpg.Connection) -> bool:
+        """Also require every table to be registered with Citus.
+
+        Covers a process that died between CREATE TABLE and
+        create_distributed_table(): the tables exist but are still local.
+        """
+        if not await super()._schema_is_current(conn):
+            return False
+        try:
+            undistributed = await conn.fetchval(
+                """
+                SELECT count(*) FROM unnest($1::text[]) AS rel
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_dist_partition WHERE logicalrelid = to_regclass(rel)
+                )
+                """,
+                list(self._DISTRIBUTED_TABLES),
+            )
+        except asyncpg.UndefinedTableError:
+            # No Citus catalog: let _initialize_schema() raise its clear error.
+            return False
+        return not undistributed
+
     async def _initialize_schema(self) -> None:
         """
         Create Citus-compatible schema and distribute tables.

@@ -27,6 +27,7 @@ from pyworkflow.engine.events import Event, EventType
 from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID as _UNSCOPED_STREAM_RUN_ID
 from pyworkflow.storage.base import StorageBackend, scope_from_storage
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
+from pyworkflow.storage.migrations.base import get_global_registry
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -50,6 +51,15 @@ RUN_SUMMARY_COLUMNS = (
     "recover_on_worker_loss, parent_run_id, nesting_depth, continued_from_run_id, "
     "continued_to_run_id"
 )
+
+
+# Fixed key for the advisory lock that serializes schema init across every
+# process sharing one database (issue #813). Must never change between
+# releases, or old and new workers would stop excluding each other.
+SCHEMA_INIT_LOCK_KEY = 0x7079776F726B666C  # b"pyworkfl"
+
+# Client-side bound on waiting for another process to finish schema init.
+SCHEMA_INIT_LOCK_TIMEOUT = 600.0
 
 
 class PostgresMigrationRunner(MigrationRunner):
@@ -268,6 +278,45 @@ class PostgresStorageBackend(StorageBackend):
     indexes for efficient querying and connection pooling for performance.
     """
 
+    # Every table and index that _initialize_schema() creates. connect() skips
+    # all DDL when these all exist and schema_versions is at the latest
+    # migration. A new index added to _initialize_schema() must be listed here
+    # too (tests/unit/backends/test_schema_init_lock.py enforces it), otherwise
+    # existing databases would never get it.
+    _SCHEMA_RELATIONS: tuple[str, ...] = (
+        "schema_versions",
+        "workflow_runs",
+        "idx_runs_status",
+        "idx_runs_workflow_name",
+        "idx_runs_created_at",
+        "idx_runs_created_at_run_id",
+        "idx_runs_idempotency_key",
+        "idx_runs_parent_run_id",
+        "events",
+        "idx_events_run_id_sequence",
+        "idx_events_run_id_type",
+        "steps",
+        "idx_steps_run_id",
+        "hooks",
+        "idx_hooks_token",
+        "idx_hooks_run_id",
+        "idx_hooks_status",
+        "schedules",
+        "idx_schedules_status",
+        "idx_schedules_next_run_time",
+        "idx_schedules_workflow_name",
+        "cancellation_flags",
+        "checkpoints",
+        "streams",
+        "signals",
+        "idx_signals_signal_id",
+        "stream_subscriptions",
+        "idx_subscriptions_status",
+        "scheduled_signals",
+        "idx_scheduled_signals_due",
+        "signal_acknowledgments",
+    )
+
     def __init__(
         self,
         dsn: str | None = None,
@@ -381,7 +430,7 @@ class PostgresStorageBackend(StorageBackend):
             from pyworkflow.storage.config import is_schema_ensured
 
             if not is_schema_ensured():
-                await self._initialize_schema()
+                await self._ensure_schema()
             self._initialized = True
 
     async def disconnect(self) -> None:
@@ -391,6 +440,68 @@ class PostgresStorageBackend(StorageBackend):
             self._pool = None
             self._pool_loop_id = None
             self._initialized = False
+
+    async def _schema_is_current(self, conn: asyncpg.Connection) -> bool:
+        """Return True if every schema relation exists and all migrations are applied.
+
+        Read-only catalog lookups, so it takes no DDL locks. ``to_regclass``
+        resolves names through search_path, the same way the unqualified DDL
+        in _initialize_schema() does.
+        """
+        missing = await conn.fetchval(
+            "SELECT count(*) FROM unnest($1::text[]) AS rel WHERE to_regclass(rel) IS NULL",
+            list(self._SCHEMA_RELATIONS),
+        )
+        if missing:
+            return False
+        version = await conn.fetchval("SELECT COALESCE(MAX(version), 0) FROM schema_versions")
+        return bool(version >= get_global_registry().get_latest_version())
+
+    async def _ensure_schema(self) -> None:
+        """Bring the schema up to date with no DDL when it already is (issue #813).
+
+        1. Check the catalog. If the schema is current, issue no DDL at all.
+        2. Otherwise take a transaction-level advisory lock on a dedicated
+           connection, so concurrent processes against one database run
+           schema init one at a time. Re-check under the lock: the process
+           that held it before us has usually just finished the work.
+        3. Run _initialize_schema() while the lock is held.
+
+        The lock is transaction-scoped (pg_advisory_xact_lock) so it is
+        released on commit, rollback, or a dropped connection, and it stays
+        correct behind a transaction-mode pgbouncer. The lock connection sits
+        outside the pool so a pool of size 1 cannot starve the DDL.
+        """
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            if await self._schema_is_current(conn):
+                logger.info("SCHEMA_INIT: schema is current, skipping DDL")
+                return
+
+        lock_conn = await asyncpg.connect(
+            dsn=self.dsn or self._build_dsn(),
+            statement_cache_size=0,
+        )
+        try:
+            async with lock_conn.transaction():
+                # Waiting on the lock is expected, so server-side timeouts must
+                # not abort it. SCHEMA_INIT_LOCK_TIMEOUT bounds the wait instead.
+                await lock_conn.execute("SET LOCAL lock_timeout = 0")
+                await lock_conn.execute("SET LOCAL statement_timeout = 0")
+                await lock_conn.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
+                logger.info("SCHEMA_INIT: waiting for schema init lock")
+                await lock_conn.execute(
+                    "SELECT pg_advisory_xact_lock($1)",
+                    SCHEMA_INIT_LOCK_KEY,
+                    timeout=SCHEMA_INIT_LOCK_TIMEOUT,
+                )
+                if await self._schema_is_current(lock_conn):
+                    logger.info("SCHEMA_INIT: schema brought current by another process")
+                    return
+                logger.info("SCHEMA_INIT: running schema init under lock")
+                await self._initialize_schema()
+        finally:
+            await lock_conn.close()
 
     async def _initialize_schema(self) -> None:
         """Create database tables if they don't exist and run migrations."""

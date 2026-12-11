@@ -149,3 +149,14 @@ def test_validate_secret_input():
     assert validate_secret_input("") is True
     assert validate_secret_input("Good-pass_1.~") is True
     assert validate_secret_input("bad pass") is not True
+
+
+def test_later_empty_assignment_counts_as_missing(tmp_path):
+    """docker compose uses the last assignment, so a trailing empty one hides a value."""
+    path = tmp_path / ".env"
+    path.write_text("DASHBOARD_API_TOKEN=" + "a" * 64 + "\nDASHBOARD_API_TOKEN=\n")
+
+    values = ensure_env_secrets(path, ["DASHBOARD_API_TOKEN"])
+
+    assert values["DASHBOARD_API_TOKEN"]
+    assert read_env_file(path)["DASHBOARD_API_TOKEN"] == values["DASHBOARD_API_TOKEN"]

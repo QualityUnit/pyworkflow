@@ -50,6 +50,7 @@ SECRET_VARS = [
     "PYWORKFLOW_MYSQL_PASSWORD",
     "PYWORKFLOW_MYSQL_ROOT_PASSWORD",
     "PYWORKFLOW_CASSANDRA_PASSWORD",
+    "DASHBOARD_API_TOKEN",
 ]
 
 _VAR_REF = re.compile(r"^\$\{(?P<name>[A-Z0-9_]+)(:?\?[^}]*)?\}$")
@@ -104,10 +105,10 @@ def _assert_redis_requires_password(doc: dict[str, Any]) -> None:
 
 
 def _assert_no_literal_secrets(doc: dict[str, Any]) -> None:
-    """Every *PASSWORD* value is a required ${VAR} reference, never a literal."""
+    """Every *PASSWORD*/*TOKEN* value is a required ${VAR} reference, never a literal."""
     for name, service in doc["services"].items():
         for key, value in _env(service).items():
-            if "PASSWORD" in key or key == "REDISCLI_AUTH":
+            if "PASSWORD" in key or "TOKEN" in key or key == "REDISCLI_AUTH":
                 match = _VAR_REF.match(value)
                 assert match, f"{name}.{key} holds a literal secret: {value!r}"
                 assert match.group("name") in SECRET_VARS, (name, key, value)
@@ -130,6 +131,11 @@ def _assert_images_pinned(doc: dict[str, Any], expected_tag: str) -> None:
         if "pyworkflow-dashboard" in image:
             repo, _, tag = image.rpartition(":")
             assert tag == expected_tag, f"{name} uses {image!r}"
+
+
+def _assert_valid_dashboard_token(token: str) -> None:
+    """The dashboard refuses tokens shorter than 32 characters or with whitespace."""
+    assert re.fullmatch(r"[\x21-\x7e]{32,}", token), "invalid dashboard token"
 
 
 def _docker_compose_available() -> bool:
@@ -201,6 +207,20 @@ def test_mysql_root_and_app_passwords_are_separate():
     assert env["MYSQL_ROOT_PASSWORD"] != env["MYSQL_PASSWORD"]
 
 
+@pytest.mark.parametrize("name", sorted(GENERATORS))
+def test_generated_dashboard_requires_api_token(name):
+    env = _env(_load(GENERATORS[name]())["services"]["dashboard-backend"])
+    match = _VAR_REF.match(env["DASHBOARD_API_TOKEN"])
+    assert match and match.group("name") == "DASHBOARD_API_TOKEN"
+    assert ":?" in env["DASHBOARD_API_TOKEN"]
+    assert "DASHBOARD_INSECURE_NO_AUTH" not in env
+
+
+@pytest.mark.parametrize("storage", ["sqlite", "file", "postgres", "mysql", "cassandra"])
+def test_stack_secrets_include_dashboard_api_token(storage):
+    assert "DASHBOARD_API_TOKEN" in docker_manager.stack_secret_vars(storage)
+
+
 def test_generated_values_cannot_inject_compose_keys():
     """A crafted storage path stays a single volume string (see also #836)."""
     hostile = "./data\n      - /:/host\n    privileged: true"
@@ -242,6 +262,15 @@ def test_generated_compose_refuses_to_start_without_env(tmp_path):
     missing = docker_manager.stack_secret_vars("postgres")
     assert any(var in result.stderr for var in missing), result.stderr
     assert "pyworkflow setup" in result.stderr
+
+
+@requires_docker_compose
+def test_generated_compose_refuses_to_start_without_dashboard_token(tmp_path):
+    (tmp_path / "docker-compose.yml").write_text(GENERATORS["sqlite"]())
+    (tmp_path / ".env").write_text("PYWORKFLOW_REDIS_PASSWORD=s3cret\nDASHBOARD_API_TOKEN=\n")
+    result = _compose_config(tmp_path, "docker-compose.yml")
+    assert result.returncode != 0
+    assert "DASHBOARD_API_TOKEN" in result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +331,7 @@ def test_setup_non_interactive_generates_private_credentials(storage, fake_docke
     secrets = _env_values(env_path)
     redis_password = secrets["PYWORKFLOW_REDIS_PASSWORD"]
     assert len(redis_password) >= 32
+    _assert_valid_dashboard_token(secrets["DASHBOARD_API_TOKEN"])
 
     compose = (isolated_env / "docker-compose.yml").read_text()
     doc = _load(compose)
@@ -374,7 +404,9 @@ def test_quickstart_non_interactive_generates_private_credentials(fake_docker, i
 
     env_path = isolated_env / ".env"
     assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
-    redis_password = _env_values(env_path)["PYWORKFLOW_REDIS_PASSWORD"]
+    secrets = _env_values(env_path)
+    redis_password = secrets["PYWORKFLOW_REDIS_PASSWORD"]
+    _assert_valid_dashboard_token(secrets["DASHBOARD_API_TOKEN"])
 
     compose = (isolated_env / "docker-compose.yml").read_text()
     doc = _load(compose)
@@ -382,6 +414,7 @@ def test_quickstart_non_interactive_generates_private_credentials(fake_docker, i
     _assert_redis_requires_password(doc)
     _assert_no_literal_secrets(doc)
     assert redis_password not in compose
+    assert secrets["DASHBOARD_API_TOKEN"] not in compose
 
     config = yaml.safe_load((isolated_env / "pyworkflow.config.yaml").read_text())
     assert config["celery"]["broker"] == f"redis://:{redis_password}@localhost:6379/0"
@@ -499,6 +532,7 @@ def test_repo_compose_passes_docker_compose_config(tmp_path):
     shutil.copy(REPO_ROOT / "docker-compose.yaml", tmp_path / "docker-compose.yaml")
     (tmp_path / ".env").write_text(
         "PYWORKFLOW_REDIS_PASSWORD=r3dis\nPYWORKFLOW_POSTGRES_PASSWORD=pg\n"
+        "DASHBOARD_API_TOKEN=0123456789abcdef0123456789abcdef\n"
     )
     result = _compose_config(tmp_path, "docker-compose.yaml")
     assert result.returncode == 0, result.stderr

@@ -23,6 +23,7 @@ Examples:
     await resume_schedule(schedule.schedule_id)
 """
 
+import dataclasses
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -39,6 +40,18 @@ from pyworkflow.storage.schemas import (
     ScheduleStatus,
 )
 from pyworkflow.utils.schedule import calculate_next_run_time
+
+
+def _require_future_cron_run(spec: ScheduleSpec) -> None:
+    """
+    Reject a cron spec that has no future run in its own timezone and after its
+    start_at, e.g. "0 0 31 2 *". end_at is ignored here: a schedule whose end
+    has passed keeps its existing behaviour (stored with no next run).
+    """
+    if not spec.cron:
+        return
+    if calculate_next_run_time(dataclasses.replace(spec, end_at=None, jitter=None)) is None:
+        raise ValueError(f"Cron expression has no future run time: {spec.cron}")
 
 
 async def create_schedule(
@@ -112,6 +125,7 @@ async def create_schedule(
 
         if not validate_cron_expression(spec.cron):
             raise ValueError(f"Invalid cron expression: {spec.cron}")
+        _require_future_cron_run(spec)
 
     # Generate schedule_id
     if schedule_id is None:
@@ -238,6 +252,12 @@ async def update_schedule(
         raise ValueError(f"Schedule not found: {schedule_id}")
 
     if spec is not None:
+        if spec.cron:
+            from pyworkflow.utils.schedule import validate_cron_expression
+
+            if not validate_cron_expression(spec.cron):
+                raise ValueError(f"Invalid cron expression: {spec.cron}")
+            _require_future_cron_run(spec)
         schedule.spec = spec
         # Recalculate next run time
         schedule.next_run_time = calculate_next_run_time(spec)

@@ -17,10 +17,11 @@ import pyworkflow
 from pyworkflow import workflow
 from pyworkflow.celery import scheduler as beat_scheduler
 from pyworkflow.celery.tasks import execute_scheduled_workflow_task
-from pyworkflow.primitives.schedule import create_schedule
+from pyworkflow.primitives.schedule import create_schedule, update_schedule
 from pyworkflow.scheduler import LocalScheduler
 from pyworkflow.storage.memory import InMemoryStorageBackend
 from pyworkflow.storage.schemas import Schedule, ScheduleSpec
+from pyworkflow.utils import schedule as schedule_utils
 from pyworkflow.utils.schedule import calculate_next_run_time, validate_cron_expression
 
 NEVER_MATCHES = ["0 0 31 2 *", "0 0 31/5 2 *", "0 0 30 2 *"]
@@ -34,13 +35,28 @@ def test_next_run_time_is_none_when_cron_never_matches(expression: str) -> None:
 
 
 @pytest.mark.parametrize("expression", NEVER_MATCHES)
-def test_validate_rejects_cron_that_never_matches(expression: str) -> None:
-    assert validate_cron_expression(expression) is False
+def test_validate_checks_syntax_only(expression: str) -> None:
+    # Reachability depends on the schedule's timezone and start_at, so it is
+    # checked by create_schedule()/update_schedule() with the full spec.
+    assert validate_cron_expression(expression) is True
 
 
-def test_validate_still_accepts_sparse_but_reachable_cron() -> None:
-    # 29 February only occurs in leap years but is still reachable.
-    assert validate_cron_expression("0 0 29 2 *") is True
+def test_legacy_non_ascii_whitespace_keeps_its_meaning() -> None:
+    # croniter 7 rejects a no-break space that croniter 6 accepted.
+    expression = "0\N{NO-BREAK SPACE}9 * * *"
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    assert validate_cron_expression(expression) is True
+    assert calculate_next_run_time(ScheduleSpec(cron=expression), now=now) == datetime(
+        2026, 1, 1, 9, tzinfo=UTC
+    )
+
+
+def test_unparseable_stored_cron_has_no_next_run() -> None:
+    # Non-ASCII digits were accepted by croniter 6 and are rejected by 7.
+    spec = ScheduleSpec(cron="\N{ARABIC-INDIC DIGIT ZERO} 9 * * *")
+
+    assert calculate_next_run_time(spec, now=datetime(2026, 1, 1, tzinfo=UTC)) is None
 
 
 @pytest.mark.asyncio
@@ -51,7 +67,7 @@ async def test_create_schedule_rejects_cron_that_never_matches() -> None:
 
     storage = InMemoryStorageBackend()
 
-    with pytest.raises(ValueError, match="Invalid cron expression"):
+    with pytest.raises(ValueError, match="no future run time"):
         await create_schedule(
             "cron_no_future_match_create", ScheduleSpec(cron="0 0 31/5 2 *"), storage=storage
         )
@@ -140,3 +156,93 @@ async def test_beat_exhausts_stored_cron_and_keeps_dispatching_valid_cron(
     now += timedelta(minutes=1)
     await scheduler._process_due_schedules()
     assert dispatched == ["stale", "valid", "valid"]
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_cron_whose_only_run_is_before_start_at() -> None:
+    @workflow(name="cron_no_future_match_start_at")
+    async def target() -> None:
+        return None
+
+    spec = ScheduleSpec(cron="0 0 1 1 * 0 2027", start_at=datetime(2028, 1, 1, tzinfo=UTC))
+
+    with pytest.raises(ValueError, match="no future run time"):
+        await create_schedule(
+            "cron_no_future_match_start_at", spec, storage=InMemoryStorageBackend()
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_uses_schedule_timezone_for_reachability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 00:30 UTC on 1 Jan 2027 is still 31 Dec 2026 in Los Angeles, so the
+    # 2027-only midnight run is ahead.
+    now = datetime(2027, 1, 1, 0, 30, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(schedule_utils, "datetime", Clock)
+
+    @workflow(name="cron_no_future_match_tz")
+    async def target() -> None:
+        return None
+
+    spec = ScheduleSpec(cron="0 0 1 1 * 0 2027", timezone="America/Los_Angeles")
+    schedule = await create_schedule(
+        "cron_no_future_match_tz", spec, storage=InMemoryStorageBackend()
+    )
+
+    assert schedule.next_run_time == datetime(2027, 1, 1, 8, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_update_rejects_cron_with_no_future_run() -> None:
+    @workflow(name="cron_no_future_match_update")
+    async def target() -> None:
+        return None
+
+    storage = InMemoryStorageBackend()
+    schedule = await create_schedule(
+        "cron_no_future_match_update", ScheduleSpec(cron="* * * * *"), storage=storage
+    )
+
+    with pytest.raises(ValueError, match="no future run time"):
+        await update_schedule(
+            schedule.schedule_id, spec=ScheduleSpec(cron="0 0 31 2 *"), storage=storage
+        )
+    unchanged = await storage.get_schedule(schedule.schedule_id)
+    assert unchanged is not None
+    assert unchanged.spec.cron == "* * * * *"
+
+
+@pytest.mark.asyncio
+async def test_unparseable_stored_cron_does_not_fire_every_tick() -> None:
+    calls: list[str] = []
+
+    @workflow(name="cron_no_future_match_unparseable")
+    async def target() -> None:
+        calls.append("ran")
+
+    storage = InMemoryStorageBackend()
+    pyworkflow.configure(storage=storage, default_runtime="local")
+    try:
+        await storage.create_schedule(
+            Schedule(
+                schedule_id="unparseable",
+                workflow_name="cron_no_future_match_unparseable",
+                spec=ScheduleSpec(cron="\N{ARABIC-INDIC DIGIT ZERO} 0 * * *"),
+                next_run_time=datetime.now(UTC) - timedelta(minutes=3),
+            )
+        )
+        scheduler = LocalScheduler(storage=storage)
+        await scheduler._tick()
+        await scheduler._tick()
+
+        assert len(calls) <= 1
+        assert not await storage.get_due_schedules(datetime.now(UTC))
+    finally:
+        pyworkflow.reset_config()

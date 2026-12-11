@@ -9,7 +9,8 @@ import random
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from croniter import CroniterBadDateError, croniter
+from croniter import CroniterBadDateError, CroniterError, croniter
+from loguru import logger
 
 from pyworkflow.storage.schemas import CalendarSpec, ScheduleSpec
 from pyworkflow.utils.duration import parse_duration
@@ -91,6 +92,17 @@ def calculate_next_run_time(
     return next_time
 
 
+def normalize_cron_expression(cron_expr: str) -> str:
+    """
+    Collapse any run of whitespace (including non-ASCII whitespace such as a
+    no-break space) between cron fields into a single ASCII space.
+
+    croniter 7 rejects non-ASCII whitespace that croniter 6 accepted, so
+    expressions stored before the upgrade keep their meaning.
+    """
+    return " ".join(cron_expr.split())
+
+
 def _next_cron_time(
     cron_expr: str,
     base_time: datetime,
@@ -105,19 +117,28 @@ def _next_cron_time(
         tz: Timezone
 
     Returns:
-        Next cron execution time, or None if the expression never matches
-        again (e.g. "0 0 31 2 *", or a year field in the past)
+        Next cron execution time, or None if the expression has no further
+        match (e.g. "0 0 31 2 *", or a year field in the past) or can no
+        longer be parsed. Returning None ends the schedule instead of letting
+        a stored schedule fail, and re-fire, on every scheduler tick.
     """
     if base_time.tzinfo is None:
         base_time = base_time.replace(tzinfo=tz)
 
-    cron = croniter(cron_expr, base_time)
     try:
+        cron = croniter(normalize_cron_expression(cron_expr), base_time)
         return cron.get_next(datetime)
     except CroniterBadDateError:
-        # croniter >= 7 raises for expressions with no future match (croniter 6
-        # mis-expanded some of them, e.g. "31/5" in the day field, to the whole
-        # field). Treat it as a schedule that has no further runs.
+        # No future match. croniter >= 7 raises here for expressions that
+        # croniter 6 mis-expanded (e.g. "31/5" in the day field).
+        return None
+    except (CroniterError, ValueError, KeyError) as e:
+        # Stored before a croniter upgrade made it invalid.
+        logger.warning(
+            "Cron expression can no longer be parsed; schedule has no next run",
+            cron=cron_expr,
+            error=str(e),
+        )
         return None
 
 
@@ -342,9 +363,9 @@ def validate_cron_expression(cron_expr: str) -> bool:
     Args:
         cron_expr: Cron expression to validate
 
-    An expression that is syntactically valid but can never match again
-    (e.g. "0 0 31 2 *") is rejected too, so it cannot create a schedule that
-    never fires.
+    This checks syntax only. Whether the expression still has a future run
+    depends on the schedule's timezone and start time; create_schedule() and
+    update_schedule() check that with the full spec.
 
     Returns:
         True if valid, False otherwise
@@ -356,10 +377,9 @@ def validate_cron_expression(cron_expr: str) -> bool:
         False
     """
     try:
-        croniter(cron_expr).get_next(datetime)
+        croniter(normalize_cron_expression(cron_expr))
         return True
-    except (ValueError, KeyError):
-        # CroniterBadDateError is a ValueError subclass.
+    except (CroniterError, ValueError, KeyError):
         return False
 
 

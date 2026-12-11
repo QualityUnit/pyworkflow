@@ -76,6 +76,8 @@ services:
       # All interfaces inside the container; the host side is 127.0.0.1 only
       - DASHBOARD_HOST=0.0.0.0
       - DASHBOARD_PORT=8585
+      # Required; enter the same token on the dashboard sign-in page.
+      - DASHBOARD_API_TOKEN=${DASHBOARD_API_TOKEN:?set it in .env (see .env.example)}
       - DASHBOARD_CORS_ORIGINS=["http://localhost:5173","http://localhost:3000"]
       - PYWORKFLOW_CELERY_BROKER=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/0
       - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/1

@@ -502,7 +502,8 @@ def _show_next_steps(docker_started: bool, dashboard_available: bool) -> None:
         print_info("  Redis:              redis://localhost:6379 (password required)")
         if dashboard_available:
             print_info("  Dashboard:          http://localhost:5173")
-            print_info("  Dashboard API:      http://localhost:8585/docs")
+            print_info("  Dashboard API:      http://localhost:8585/api/v1")
+            print_info(f"  Dashboard sign-in:  use DASHBOARD_API_TOKEN from {ENV_FILE_NAME}")
         print_info("")
         print_info(f"  Services listen on 127.0.0.1 only; credentials are in {ENV_FILE_NAME}.")
         print_info(f"  Keep {ENV_FILE_NAME} and pyworkflow.config.yaml out of version control.")

@@ -953,7 +953,8 @@ def _show_next_steps(
         print_info("  • Redis:              redis://localhost:6379 (password required)")
         if dashboard_available:
             print_info("  • Dashboard:          http://localhost:5173")
-            print_info("  • Dashboard API:      http://localhost:8585/docs")
+            print_info("  • Dashboard API:      http://localhost:8585/api/v1")
+            print_info(f"  • Dashboard sign-in:  use DASHBOARD_API_TOKEN from {ENV_FILE_NAME}")
         _print_stack_security_notes()
 
     print_info("\nNext steps:")

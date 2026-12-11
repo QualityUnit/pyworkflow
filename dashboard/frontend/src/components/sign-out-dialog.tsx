@@ -1,5 +1,6 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useLocation } from '@tanstack/react-router'
-import { useAuthStore } from '@/stores/auth-store'
+import { clearApiToken } from '@/lib/auth-token'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 
 interface SignOutDialogProps {
@@ -10,10 +11,11 @@ interface SignOutDialogProps {
 export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
   const navigate = useNavigate()
   const location = useLocation()
-  const { auth } = useAuthStore()
+  const queryClient = useQueryClient()
 
   const handleSignOut = () => {
-    auth.reset()
+    clearApiToken()
+    queryClient.clear()
     // Preserve current location for redirect after sign-in
     const currentPath = location.href
     navigate({
@@ -28,7 +30,7 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
       open={open}
       onOpenChange={onOpenChange}
       title='Sign out'
-      desc='Are you sure you want to sign out? You will need to sign in again to access your account.'
+      desc='Are you sure you want to sign out? You will need to enter the API token again.'
       confirmText='Sign out'
       destructive
       handleConfirm={handleSignOut}

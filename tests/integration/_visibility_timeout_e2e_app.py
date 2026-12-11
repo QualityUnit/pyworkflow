@@ -30,6 +30,7 @@ VT = int(os.environ.get("E2E_VT", "8"))
 SLEEP_S = int(os.environ.get("E2E_SLEEP_S", "30"))
 LONG_S = float(os.environ.get("E2E_LONG_S", "25"))
 RETRY_S = int(os.environ.get("E2E_RETRY_S", "30"))
+TWO_SLEEPS_S = int(os.environ.get("E2E_TWO_SLEEPS_S", "12"))
 
 # Scaled-down visibility timeout; everything else is the library default.
 celery_app.conf.broker_transport_options = {"visibility_timeout": VT}
@@ -115,6 +116,14 @@ async def flaky(tag: str) -> str:
 @workflow(durable=True)
 async def vt_sleep_then_charge(tag: str) -> str:
     await sleep(SLEEP_S)
+    return await charge(tag)
+
+
+@workflow(durable=True)
+async def vt_two_sleeps(tag: str) -> str:
+    # The second deadline is scheduled by the resume of the first one.
+    await sleep(TWO_SLEEPS_S)
+    await sleep(TWO_SLEEPS_S)
     return await charge(tag)
 
 

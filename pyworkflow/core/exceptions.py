@@ -140,12 +140,12 @@ class RetryableError(WorkflowError):
             return int(self.retry_after.total_seconds())
 
         if isinstance(self.retry_after, datetime):
-            # Naive datetimes are UTC; aware ones are compared in their own zone.
+            # Naive datetimes are UTC. Aware ones are compared in UTC, so a
+            # daylight-saving change in their zone does not skew the delay.
             if self.retry_after.tzinfo is None:
-                now = datetime.now(UTC).replace(tzinfo=None)
+                delta = self.retry_after - datetime.now(UTC).replace(tzinfo=None)
             else:
-                now = datetime.now(self.retry_after.tzinfo)
-            delta = self.retry_after - now
+                delta = self.retry_after.astimezone(UTC) - datetime.now(UTC)
             return max(0, math.ceil(delta.total_seconds()))
 
         return None

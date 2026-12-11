@@ -247,6 +247,9 @@ def defer(task: Task, delay: float, *, recheck: bool = False) -> None:
     sig = task.signature_from_request(request, countdown=countdown, headers=headers)
     options = dict(sig.options)
     options.pop("redelivered", None)
+    # Not part of the execution options Celery forwards on retry.
+    if getattr(request, "ignore_result", False):
+        options["ignore_result"] = True
     CeleryTask.apply_async(task, sig.args, sig.kwargs, **options)
 
 

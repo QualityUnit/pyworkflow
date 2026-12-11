@@ -571,3 +571,55 @@ def test_delivery_that_lost_its_lease_does_not_mark_the_message_done(env):
 
     assert executions == ["charge"]
     assert not env.client.is_marked(f"{DONE_KEY_PREFIX}m-lost:0")
+
+
+# --- review/E2E round 2 -------------------------------------------------------
+
+
+def test_each_deadline_resume_gets_its_own_singleton_scope(env):
+    """
+    A deadline resume keeps its singleton lock until the resume it runs returns.
+    The next deadline scheduled from that resume (two sleeps in a row) must not
+    collide with it, while scheduling the same deadline twice still dedups.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    first = datetime.now(UTC) + timedelta(seconds=30)
+    second = first + timedelta(seconds=30)
+    celery_tasks.schedule_workflow_resumption("run_s", first)
+    celery_tasks.schedule_workflow_resumption("run_s", first)
+    celery_tasks.schedule_workflow_resumption("run_s", second)
+    celery_tasks.schedule_workflow_resumption("run_s", datetime.now(UTC))
+
+    scopes = [call["kwargs"]["dedup_scope"] for call in env.scheduled]
+    assert scopes[0] == scopes[1]
+    assert scopes[0].startswith("deadline:") and scopes[2].startswith("deadline:")
+    assert scopes[0] != scopes[2]
+    assert scopes[3] == "immediate"
+
+    task = celery_tasks.resume_workflow_task
+    keys = {task.generate_lock(task.name, ["run_s"], call["kwargs"]) for call in env.scheduled}
+    assert len(keys) == 3
+
+
+def test_rearmed_delivery_keeps_ignore_result(env):
+    _make_workflow("vt_noresult", [])
+    _create_run(env.storage, "run_nr", "vt_noresult", RunStatus.SUSPENDED)
+    task = celery_tasks.resume_workflow_task
+    task.push_request(
+        id="m-nr",
+        retries=0,
+        args=["run_nr"],
+        kwargs={},
+        ignore_result=True,
+        delivery_info={},
+        **{NOT_BEFORE_HEADER: time.time() + 5000},
+    )
+    try:
+        with pytest.raises(Ignore):
+            task.run("run_nr")
+    finally:
+        task.pop_request()
+
+    (sent,) = env.republished
+    assert sent["ignore_result"] is True

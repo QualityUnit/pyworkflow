@@ -244,6 +244,7 @@ def _assert_ran_once_each_attempt(cluster: _Cluster, run_id: str, tag: str, atte
     ("workflow_name", "attempts", "timeout"),
     [
         ("vt_sleep_then_charge", 1, 90),
+        ("vt_two_sleeps", 1, 90),
         ("vt_long_inline", 1, 90),
         ("vt_resume_long_inline", 1, 90),
         ("vt_long_dispatched", 1, 90),
@@ -274,5 +275,10 @@ def test_work_longer_than_visibility_timeout_runs_once(
         _, events = cluster._run_and_events(run_id)
         slept_at = next(e for e in events if e.type.value == "sleep.started").timestamp
         assert starts[0]["t"] - slept_at.timestamp() >= 30 - 0.5
+    if workflow_name == "vt_two_sleeps":
+        _, events = cluster._run_and_events(run_id)
+        sleeps = [e for e in events if e.type.value == "sleep.started"]
+        assert len(sleeps) == 2
+        assert starts[0]["t"] - sleeps[0].timestamp.timestamp() >= 2 * 12 - 0.5
     if workflow_name == "vt_retry":
         assert starts[1]["t"] - ends[0]["t"] >= 30 - 0.5

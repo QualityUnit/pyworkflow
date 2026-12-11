@@ -3250,12 +3250,14 @@ def schedule_workflow_resumption(
     )
 
     # Schedule the resume task. Delayed (deadline) resumes hold their
-    # singleton lock for the whole countdown; scoping them separately keeps
-    # them from swallowing immediate resumes (e.g. resume_hook wake-ups)
-    # enqueued while the countdown is pending. Extra resume executions are
-    # harmless: they wait for the run's lease, and try_claim_run drops all but
-    # the first.
-    dedup_scope = "deadline" if delay_seconds > 0 else "immediate"
+    # singleton lock for the whole countdown, and until the resume they run
+    # returns. Scoping each deadline separately keeps them from swallowing
+    # immediate resumes (e.g. resume_hook wake-ups) enqueued while the
+    # countdown is pending, and the next deadline scheduled by the resume that
+    # is running (e.g. two sleeps in a row). Scheduling the same deadline twice
+    # still dedups. Extra resume executions are harmless: they wait for the
+    # run's lease, and try_claim_run drops all but the first.
+    dedup_scope = f"deadline:{resume_at.timestamp():.3f}" if delay_seconds > 0 else "immediate"
     # A countdown the broker would hold past its visibility_timeout is restored
     # and delivered again, so a long delay is split into shorter hops: the task
     # fires early and re-arms itself until its not_before time (#821).

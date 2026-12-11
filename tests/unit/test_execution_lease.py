@@ -347,3 +347,17 @@ def test_retry_after_is_normalised_to_seconds():
     other_zone = datetime.now(timezone(timedelta(hours=5))) + timedelta(seconds=60)
     assert 59 <= delay(other_zone) <= 60
     assert delay(datetime.now(UTC) - timedelta(seconds=60)) == 0
+
+
+def test_aware_retry_after_is_not_skewed_by_a_daylight_saving_change():
+    from datetime import UTC, datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from pyworkflow.core.exceptions import RetryableError
+
+    # 200 days ahead is on the other side of a DST change in New York, so the
+    # wall-clock difference in that zone is off by an hour.
+    target = (datetime.now(UTC) + timedelta(days=200)).astimezone(ZoneInfo("America/New_York"))
+    delay = RetryableError("x", retry_after=target).get_retry_delay_seconds()
+    assert delay is not None
+    assert abs(delay - 200 * 86400) <= 2

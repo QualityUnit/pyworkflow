@@ -248,11 +248,51 @@ jobs:
           skip-existing: true
           print-hash: true
 
-      - name: Test installation from TestPyPI
+  # Post-publish smoke check of the TestPyPI upload. Only pyworkflow-engine itself
+  # comes from TestPyPI (wheel only, no deps); every dependency comes from PyPI.
+  # Never mix the two indexes in one resolve: TestPyPI names are not reserved.
+  # Runs without id-token and is informational: publish-to-pypi does not wait on it,
+  # because the `test` job already installs and checks this exact wheel.
+  verify-testpypi:
+    name: Verify TestPyPI Upload
+    needs: [verify-version, publish-to-testpypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Download pyworkflow-engine wheel from TestPyPI
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
-          sleep 30  # Wait for package to be available
-          pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ pyworkflow-engine==${{ needs.verify-version.outputs.version }} || true
-          echo "⚠️ TestPyPI installation test completed (may fail if dependencies unavailable on TestPyPI)"
+          # TestPyPI can take a few minutes to serve a new upload: bounded retry.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if pip download --no-deps --only-binary :all: --no-cache-dir \
+                --index-url https://test.pypi.org/simple/ \
+                --dest testpypi-dist "pyworkflow-engine==${VERSION}"; then
+              exit 0
+            fi
+            echo "Attempt ${attempt}/10: pyworkflow-engine==${VERSION} not available yet, retrying in 30s"
+            sleep 30
+          done
+          echo "::error::pyworkflow-engine==${VERSION} was not downloadable from TestPyPI"
+          exit 1
+
+      - name: Install wheel with dependencies from PyPI only
+        run: |
+          pip install --index-url https://pypi.org/simple/ testpypi-dist/pyworkflow_engine-*.whl
+
+      - name: Smoke test
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          python -c "import os, pyworkflow; assert pyworkflow.__version__ == os.environ['VERSION'], pyworkflow.__version__; print(f'PyWorkflow version: {pyworkflow.__version__}')"
+          python -c "from pyworkflow import workflow, step, start; print('✅ Core imports successful')"
+          pyworkflow --version
 
   publish-to-pypi:
     name: Publish to Production PyPI

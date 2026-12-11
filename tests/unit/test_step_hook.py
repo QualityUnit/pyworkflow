@@ -7,13 +7,23 @@ import pytest
 from pyworkflow.context.base import reset_context, set_context
 from pyworkflow.context.local import LocalContext
 from pyworkflow.core.exceptions import SuspensionSignal
+from pyworkflow.core.step import _generate_step_id
 from pyworkflow.primitives.step_checkpoint import (
     reset_step_execution_context,
     set_step_execution_context,
 )
-from pyworkflow.primitives.step_hook import step_hook
+from pyworkflow.primitives.step_hook import step_hook, step_hook_id
 from pyworkflow.storage.memory import InMemoryStorageBackend
 from pyworkflow.storage.schemas import RunStatus, WorkflowRun
+
+
+def _owned_hook_created(**kwargs):
+    """HOOK_CREATED as step_hook() records it for step ``step_test_abc123``."""
+    from pyworkflow.engine.events import create_hook_created_event
+
+    event = create_hook_created_event(**kwargs)
+    event.data["step_id"] = "step_test_abc123"
+    return event
 
 
 class TestStepHook:
@@ -71,13 +81,13 @@ class TestStepHook:
             payload = {"approved": True, "comment": "Looks good"}
             event = create_hook_received_event(
                 run_id=run_id,
-                hook_id="step_hook_review_0",
+                hook_id=step_hook_id("step_test_abc123", "review", 0),
                 payload=serialize(payload),
             )
             await storage.record_event(event)
 
             # Reset hook counter for re-execution simulation
-            ctx._step_hook_counter = 0
+            ctx.set_step_hook_counter(0)
 
             # Second call - should return the payload
             result = await step_hook("review")
@@ -112,7 +122,7 @@ class TestStepHook:
 
             assert len(tokens) == 1
             assert run_id in tokens[0]
-            assert "step_hook_review_0" in tokens[0]
+            assert step_hook_id("step_test_abc123", "review", 0) in tokens[0]
         finally:
             reset_step_execution_context(step_tokens)
             reset_context(ctx_token)
@@ -138,7 +148,7 @@ class TestStepHook:
                 await step_hook("review")
 
             # Reset counter for re-execution
-            ctx._step_hook_counter = 0
+            ctx.set_step_hook_counter(0)
 
             # Second call without HOOK_RECEIVED - should re-suspend
             with pytest.raises(SuspensionSignal):
@@ -173,17 +183,17 @@ class TestStepHook:
             try:
                 await step_hook("hook_a")
             except SuspensionSignal as e:
-                assert e.data["hook_id"] == "step_hook_hook_a_0"
+                assert e.data["hook_id"] == step_hook_id("step_test_abc123", "hook_a", 0)
 
             # Reset counter and simulate first hook received
-            ctx._step_hook_counter = 0
+            ctx.set_step_hook_counter(0)
 
             from pyworkflow.engine.events import create_hook_received_event
             from pyworkflow.serialization.encoder import serialize
 
             event = create_hook_received_event(
                 run_id=run_id,
-                hook_id="step_hook_hook_a_0",
+                hook_id=step_hook_id("step_test_abc123", "hook_a", 0),
                 payload=serialize({"ok": True}),
             )
             await storage.record_event(event)
@@ -196,7 +206,7 @@ class TestStepHook:
             try:
                 await step_hook("hook_b")
             except SuspensionSignal as e:
-                assert e.data["hook_id"] == "step_hook_hook_b_1"
+                assert e.data["hook_id"] == step_hook_id("step_test_abc123", "hook_b", 1)
         finally:
             reset_step_execution_context(step_tokens)
             reset_context(ctx_token)
@@ -251,7 +261,9 @@ class TestStepHookInlineSuspension:
 
             # Deliver the external answer. resume_hook() drives the local runtime
             # to resume the workflow synchronously.
-            token = create_hook_token(run_id, "step_hook_review_0")
+            token = create_hook_token(
+                run_id, step_hook_id(_generate_step_id("inline_review_step", (), {}), "review", 0)
+            )
             await resume_hook(token, {"approved": True}, storage=storage)
 
             # The run must now be COMPLETE and carry the payload returned by step_hook().
@@ -312,7 +324,7 @@ class TestStepHookInlineSuspension:
             from pyworkflow.engine.events import create_hook_received_event
             from pyworkflow.serialization.encoder import serialize
 
-            hook_id = "step_hook_approval_0"
+            hook_id = step_hook_id(_generate_step_id("crash_replay_step", (), {}), "approval", 0)
             await storage.record_event(
                 create_hook_received_event(
                     run_id=run_id,
@@ -421,7 +433,10 @@ class TestStepHookInlineSuspension:
 
             # Answer round one -> local runtime resumes -> suspends on round two.
             await resume_hook(
-                create_hook_token(run_id, "step_hook_round_one_0"),
+                create_hook_token(
+                    run_id,
+                    step_hook_id(_generate_step_id("two_round_step", (), {}), "round_one", 0),
+                ),
                 {"n": 1},
                 storage=storage,
             )
@@ -429,7 +444,10 @@ class TestStepHookInlineSuspension:
 
             # Answer round two -> run completes.
             await resume_hook(
-                create_hook_token(run_id, "step_hook_round_two_1"),
+                create_hook_token(
+                    run_id,
+                    step_hook_id(_generate_step_id("two_round_step", (), {}), "round_two", 1),
+                ),
                 {"n": 2},
                 storage=storage,
             )
@@ -499,7 +517,11 @@ class TestStepHookInlineSuspension:
             # auto-resume), then replay with a fresh executor.
             await storage.record_event(
                 create_hook_received_event(
-                    run_id=run_id, hook_id="step_hook_r1_0", payload=serialize({"n": 1})
+                    run_id=run_id,
+                    hook_id=step_hook_id(
+                        _generate_step_id("two_round_crash_step", (), {}), "r1", 0
+                    ),
+                    payload=serialize({"n": 1}),
                 )
             )
             await resume(run_id, storage=storage)
@@ -509,7 +531,11 @@ class TestStepHookInlineSuspension:
             # replay once more; the run must complete.
             await storage.record_event(
                 create_hook_received_event(
-                    run_id=run_id, hook_id="step_hook_r2_1", payload=serialize({"n": 2})
+                    run_id=run_id,
+                    hook_id=step_hook_id(
+                        _generate_step_id("two_round_crash_step", (), {}), "r2", 1
+                    ),
+                    payload=serialize({"n": 2}),
                 )
             )
             result = await resume(run_id, storage=storage)
@@ -548,16 +574,17 @@ class TestStepHookCounterAPI:
         )
         ctx._is_step_worker = True
 
-        # Simulate a checkpoint/restore across a process boundary: the app poked
-        # the counter to 3 before re-executing the step.
-        ctx.set_step_hook_counter(3)
-
         ctx_token = set_context(ctx)
         step_tokens = set_step_execution_context(f"{run_id}:step_test_abc123", storage)
         try:
+            # Simulate a checkpoint/restore across a process boundary: the step
+            # restores the counter to 3 before repeating the call it suspended on.
+            ctx.set_step_hook_counter(3)
             with pytest.raises(SuspensionSignal) as exc_info:
                 await step_hook("resume_point")
-            assert exc_info.value.data["hook_id"] == "step_hook_resume_point_3"
+            assert exc_info.value.data["hook_id"] == step_hook_id(
+                "step_test_abc123", "resume_point", 3
+            )
             # The counter advanced past the restored value.
             assert ctx.get_step_hook_counter() == 4
         finally:
@@ -624,7 +651,6 @@ class TestStepHookTimeout:
         """Re-execution after the deadline returns STEP_HOOK_TIMEOUT (on_timeout="return")."""
         from datetime import UTC, datetime, timedelta
 
-        from pyworkflow.engine.events import create_hook_created_event
         from pyworkflow.primitives.step_hook import STEP_HOOK_TIMEOUT, StepHookTimeout
 
         storage = InMemoryStorageBackend()
@@ -634,9 +660,9 @@ class TestStepHookTimeout:
         )
         # Simulate a prior execution that created the hook with a now-past deadline
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
-                hook_id="step_hook_tick_0",
+                hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",
                 expires_at=datetime.now(UTC) - timedelta(seconds=5),
                 name="tick",
@@ -658,17 +684,15 @@ class TestStepHookTimeout:
         """Legacy mode keeps waiting: expired hook re-suspends without resume_at."""
         from datetime import UTC, datetime, timedelta
 
-        from pyworkflow.engine.events import create_hook_created_event
-
         storage = InMemoryStorageBackend()
         run_id = "test_run_to_4"
         await storage.create_run(
             WorkflowRun(run_id=run_id, workflow_name="test_workflow", status=RunStatus.RUNNING)
         )
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
-                hook_id="step_hook_tick_0",
+                hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",
                 expires_at=datetime.now(UTC) - timedelta(seconds=5),
                 name="tick",
@@ -691,7 +715,6 @@ class TestStepHookTimeout:
         from datetime import UTC, datetime, timedelta
 
         from pyworkflow.engine.events import (
-            create_hook_created_event,
             create_hook_received_event,
         )
         from pyworkflow.serialization.encoder import serialize
@@ -702,9 +725,9 @@ class TestStepHookTimeout:
             WorkflowRun(run_id=run_id, workflow_name="test_workflow", status=RunStatus.RUNNING)
         )
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
-                hook_id="step_hook_tick_0",
+                hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",
                 expires_at=datetime.now(UTC) - timedelta(seconds=5),
                 name="tick",
@@ -713,7 +736,7 @@ class TestStepHookTimeout:
         await storage.record_event(
             create_hook_received_event(
                 run_id=run_id,
-                hook_id="step_hook_tick_0",
+                hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 payload=serialize({"index": 3}),
             )
         )
@@ -732,8 +755,6 @@ class TestStepHookTimeout:
         """Re-execution before the deadline re-suspends carrying the original deadline."""
         from datetime import UTC, datetime, timedelta
 
-        from pyworkflow.engine.events import create_hook_created_event
-
         storage = InMemoryStorageBackend()
         run_id = "test_run_to_6"
         await storage.create_run(
@@ -741,9 +762,9 @@ class TestStepHookTimeout:
         )
         deadline = datetime.now(UTC) + timedelta(seconds=120)
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
-                hook_id="step_hook_tick_0",
+                hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",
                 expires_at=deadline,
                 name="tick",

@@ -24,7 +24,7 @@ from pyworkflow.engine.events import (
     create_hook_received_event,
 )
 from pyworkflow.primitives.resume_hook import create_hook_token, resume_hook
-from pyworkflow.primitives.step_hook import step_hook
+from pyworkflow.primitives.step_hook import step_hook, step_hook_id
 from pyworkflow.serialization.decoder import deserialize_args
 from pyworkflow.serialization.encoder import serialize
 from pyworkflow.storage.file import FileStorageBackend
@@ -96,7 +96,9 @@ class TestInlineSuspensionFileStorage:
         storage_resume = _fresh_backend(storage_path)
         configure(storage=storage_resume, default_durable=True)
 
-        token = create_hook_token(run_id, "step_hook_review_0")
+        token = create_hook_token(
+            run_id, step_hook_id(_generate_step_id("review_step", (), {}), "review", 0)
+        )
         await resume_hook(token, {"approved": True}, storage=storage_resume)
 
         assert await _status(storage_path, run_id) == RunStatus.COMPLETED
@@ -126,7 +128,7 @@ class TestInlineSuspensionFileStorage:
 
         # Crash: the answer was recorded (HOOK_RECEIVED) but the process died
         # before resuming. Record it directly, then replay from a fresh backend.
-        hook_id = "step_hook_approval_0"
+        hook_id = step_hook_id(_generate_step_id("crash_step", (), {}), "approval", 0)
         reset_config()
         storage_resume = _fresh_backend(storage_path)
         configure(storage=storage_resume, default_durable=True)
@@ -177,7 +179,11 @@ class TestInlineSuspensionFileStorage:
         storage_r1 = _fresh_backend(storage_path)
         configure(storage=storage_r1, default_durable=True)
         await resume_hook(
-            create_hook_token(run_id, "step_hook_round_one_0"), {"n": 1}, storage=storage_r1
+            create_hook_token(
+                run_id, step_hook_id(_generate_step_id("two_round_step", (), {}), "round_one", 0)
+            ),
+            {"n": 1},
+            storage=storage_r1,
         )
         assert await _status(storage_path, run_id) == RunStatus.SUSPENDED
 
@@ -186,7 +192,11 @@ class TestInlineSuspensionFileStorage:
         storage_r2 = _fresh_backend(storage_path)
         configure(storage=storage_r2, default_durable=True)
         await resume_hook(
-            create_hook_token(run_id, "step_hook_round_two_1"), {"n": 2}, storage=storage_r2
+            create_hook_token(
+                run_id, step_hook_id(_generate_step_id("two_round_step", (), {}), "round_two", 1)
+            ),
+            {"n": 2},
+            storage=storage_r2,
         )
 
         assert await _status(storage_path, run_id) == RunStatus.COMPLETED
@@ -278,7 +288,11 @@ class TestInlineSuspensionFileStorage:
         storage_answer = _fresh_backend(storage_path)
         configure(storage=storage_answer, default_durable=True)
         await resume_hook(
-            create_hook_token(run_id, "step_hook_patient_0"), {"ok": True}, storage=storage_answer
+            create_hook_token(
+                run_id, step_hook_id(_generate_step_id("patient_step", (), {}), "patient", 0)
+            ),
+            {"ok": True},
+            storage=storage_answer,
         )
         assert await _status(storage_path, run_id) == RunStatus.COMPLETED
         run = await _fresh_backend(storage_path).get_run(run_id)

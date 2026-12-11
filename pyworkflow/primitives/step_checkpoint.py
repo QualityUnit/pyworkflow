@@ -33,6 +33,30 @@ _step_id: ContextVar[str | None] = ContextVar("_step_id", default=None)
 _step_name: ContextVar[str | None] = ContextVar("_step_name", default=None)
 
 
+class StepHookCounter:
+    """Number of step_hook() calls made so far by the current step execution.
+
+    A fresh counter is installed for every step execution, so the n-th
+    step_hook() call of a step gets the same index on every (re-)execution of
+    that step, on any worker, and independently of other steps.
+
+    ``restored`` is set when the app sets the counter itself (see
+    ``WorkflowContext.set_step_hook_counter``): the index is then chosen by the
+    app rather than by the order of the calls.
+    """
+
+    __slots__ = ("value", "restored")
+
+    def __init__(self) -> None:
+        self.value = 0
+        self.restored = False
+
+
+_step_hook_counter: ContextVar[StepHookCounter | None] = ContextVar(
+    "_step_hook_counter", default=None
+)
+
+
 def set_step_execution_context(
     step_run_id: str,
     storage: Any,
@@ -52,6 +76,8 @@ def set_step_execution_context(
             engine can record a matching STEP_SUSPENDED event.
         step_name: Human-readable step name, recorded alongside STEP_SUSPENDED.
 
+    Also starts a fresh step_hook() counter for this step execution.
+
     Returns:
         Tokens for resetting context
     """
@@ -59,16 +85,18 @@ def set_step_execution_context(
     t2 = _step_storage.set(storage)
     t3 = _step_id.set(step_id)
     t4 = _step_name.set(step_name)
-    return (t1, t2, t3, t4)
+    t5 = _step_hook_counter.set(StepHookCounter())
+    return (t1, t2, t3, t4, t5)
 
 
 def reset_step_execution_context(tokens: tuple) -> None:
     """Reset the step execution context."""
-    t1, t2, t3, t4 = tokens
+    t1, t2, t3, t4, t5 = tokens
     _step_run_id.reset(t1)
     _step_storage.reset(t2)
     _step_id.reset(t3)
     _step_name.reset(t4)
+    _step_hook_counter.reset(t5)
 
 
 def get_step_run_id() -> str | None:
@@ -89,6 +117,11 @@ def get_step_id() -> str | None:
 def get_step_name() -> str | None:
     """Get the name of the currently executing step, if known."""
     return _step_name.get()
+
+
+def get_step_hook_counter_cell() -> StepHookCounter | None:
+    """Get the step_hook() counter of the currently executing step, if any."""
+    return _step_hook_counter.get()
 
 
 async def save_step_checkpoint(data: dict) -> None:

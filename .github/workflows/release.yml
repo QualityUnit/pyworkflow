@@ -112,10 +112,9 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+    # No checkout: from a checkout root, `python -c "import pyworkflow"` would import
+    # the source tree instead of the installed wheel this job is meant to test.
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:

@@ -1,12 +1,15 @@
 """Dashboard configuration using pydantic-settings."""
 
 import ipaddress
+import re
 from enum import Enum
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, DotEnvSettingsSource, PydanticBaseSettingsSource
 
 MIN_API_TOKEN_LENGTH = 32
+# Visible ASCII only: the token travels in an HTTP header and is typed into the sign-in form.
+_API_TOKEN_PATTERN = re.compile(r"[\x21-\x7e]+")
 
 
 class DashboardConfigError(RuntimeError):
@@ -78,6 +81,14 @@ class Settings(BaseSettings):
     # Interactive API docs (/docs, /redoc, /openapi.json) are off unless enabled.
     enable_docs: bool = False
 
+    @field_validator("host")
+    @classmethod
+    def _strip_ipv6_brackets(cls, value: str) -> str:
+        # "[::1]" is URL syntax; uvicorn binds the bare address.
+        if value.startswith("[") and value.endswith("]"):
+            return value[1:-1]
+        return value
+
     # CORS configuration
     cors_origins: list[str] = ["http://localhost:5173", "http://localhost:3000"]
 
@@ -104,14 +115,6 @@ class Settings(BaseSettings):
             )
         return init_settings, env_settings, dotenv_settings, file_secret_settings
 
-    def auth_mode(self) -> AuthMode:
-        """Return how requests are authenticated, without validating the configuration."""
-        if self.api_token is not None and self.api_token.get_secret_value():
-            return AuthMode.TOKEN
-        if self.insecure_no_auth and is_loopback_host(self.host):
-            return AuthMode.INSECURE_LOCAL
-        return AuthMode.UNCONFIGURED
-
     def validate_access_control(self) -> AuthMode:
         """Check that the API will not be served without access control.
 
@@ -124,6 +127,11 @@ class Settings(BaseSettings):
                 raise DashboardConfigError(
                     f"DASHBOARD_API_TOKEN must be at least {MIN_API_TOKEN_LENGTH} characters "
                     "long. Generate one with: openssl rand -hex 32"
+                )
+            if not _API_TOKEN_PATTERN.fullmatch(token):
+                raise DashboardConfigError(
+                    "DASHBOARD_API_TOKEN may only contain visible ASCII characters, without "
+                    "spaces. Generate one with: openssl rand -hex 32"
                 )
             return AuthMode.TOKEN
 

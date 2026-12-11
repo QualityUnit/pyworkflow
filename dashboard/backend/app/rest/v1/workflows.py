@@ -3,9 +3,10 @@
 from fastapi import APIRouter, HTTPException
 
 from app.controllers.workflow_controller import WorkflowController
+from app.dependencies.auth import ProtectedAPIRoute
 from app.schemas.workflow import WorkflowListResponse, WorkflowResponse
 
-router = APIRouter()
+router = APIRouter(route_class=ProtectedAPIRoute)
 
 
 @router.get("", response_model=WorkflowListResponse)

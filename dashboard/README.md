@@ -49,7 +49,8 @@ value of `DASHBOARD_API_TOKEN`.
 For local development only, you can run without a token by setting
 `DASHBOARD_INSECURE_NO_AUTH=true`. This works only while `DASHBOARD_HOST` is a loopback
 address (the default), accepts only requests from the same machine, and logs a warning
-at startup.
+at startup. Requests that arrive through a reverse proxy (with `Forwarded`,
+`X-Forwarded-For` or `X-Real-IP` headers) are refused; use a token behind a proxy.
 
 API docs (`/docs`, `/redoc`, `/openapi.json`) are off by default. Set
 `DASHBOARD_ENABLE_DOCS=true` to serve them; the API itself still requires the token.
@@ -76,7 +77,7 @@ Environment variables (prefix with `DASHBOARD_`):
 
 | Variable | Default                     | Description |
 |----------|-----------------------------|-------------|
-| `DASHBOARD_API_TOKEN` | (none, required)            | Bearer token required on every API route except `/api/v1/health`. At least 32 characters. |
+| `DASHBOARD_API_TOKEN` | (none, required)            | Bearer token required on every API route except `/api/v1/health`. At least 32 visible ASCII characters, no spaces. |
 | `DASHBOARD_INSECURE_NO_AUTH` | `false`                 | Local development only: no authentication. Refused unless `DASHBOARD_HOST` is a loopback address. |
 | `DASHBOARD_ENABLE_DOCS` | `false`                     | Serve `/docs`, `/redoc` and `/openapi.json` |
 | `DASHBOARD_STORAGE_TYPE` | `file`                      | Storage backend type |

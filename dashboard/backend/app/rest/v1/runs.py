@@ -9,12 +9,13 @@ from loguru import logger
 import pyworkflow
 from app.controllers.run_controller import RunController
 from app.dependencies import get_storage
+from app.dependencies.auth import ProtectedAPIRoute
 from app.schemas.event import EventListResponse
 from app.schemas.run import RunDetailResponse, RunListResponse, StartRunRequest, StartRunResponse
 from app.services.run_service import InvalidRunArgumentsError, WorkflowSignatureError
 from pyworkflow.storage.base import StorageBackend
 
-router = APIRouter()
+router = APIRouter(route_class=ProtectedAPIRoute)
 
 
 @router.get("", response_model=RunListResponse)

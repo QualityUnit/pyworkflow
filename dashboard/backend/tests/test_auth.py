@@ -137,6 +137,23 @@ async def test_wrong_credentials_are_rejected(client, header):
     assert response.status_code == 401
 
 
+async def test_body_is_not_parsed_before_authentication(client, started_runs):
+    """An anonymous caller gets 401 even if the body is not valid JSON."""
+    app = client._transport.app  # type: ignore[attr-defined]
+    unsafe = [(m, p) for m, p in _api_routes(app) if m != "GET" and p not in PUBLIC_PATHS]
+    assert unsafe, "expected state-changing routes to be registered"
+
+    for method, path in unsafe:
+        response = await client.request(
+            method,
+            _concrete(path),
+            content=b'{"workflow_name": ',
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 401, (method, path, response.text)
+    assert started_runs == []
+
+
 async def test_valid_token_grants_access(client):
     runs = await client.get("/api/v1/runs", headers=AUTH)
     assert runs.status_code == 200
@@ -335,6 +352,29 @@ async def test_startup_refuses_short_token(monkeypatch):
             pass
 
 
+@pytest.mark.parametrize(
+    "token",
+    [" " * 40, "\t" * 40, f" {TOKEN}", f"{TOKEN} ", "token with spaces 0123456789abcdef"],
+)
+async def test_startup_refuses_token_with_whitespace(monkeypatch, token):
+    from app.config import DashboardConfigError
+
+    monkeypatch.setenv("DASHBOARD_API_TOKEN", token)
+    app = _make_app()
+    with pytest.raises(DashboardConfigError, match="visible ASCII"):
+        async with app.router.lifespan_context(app):
+            pass
+
+
+@pytest.mark.parametrize("token", ["short", " " * 40])
+async def test_requests_fail_closed_with_invalid_token_configured(monkeypatch, token):
+    """Without startup validation, a token that startup would refuse still serves nothing."""
+    monkeypatch.setenv("DASHBOARD_API_TOKEN", token)
+    async for client in _client(_make_app()):
+        response = await client.get("/api/v1/runs", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 503
+
+
 async def test_startup_with_token_succeeds(configured):  # noqa: ARG001
     app = _make_app()
     async with app.router.lifespan_context(app):
@@ -363,6 +403,32 @@ async def test_insecure_mode_on_loopback_allows_local_clients_only(monkeypatch):
         assert (await client.get("/api/v1/runs")).status_code == 200
     async for client in _client(app, client_host="203.0.113.7"):
         assert (await client.get("/api/v1/runs")).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        {"X-Forwarded-For": "127.0.0.1"},
+        {"Forwarded": "for=127.0.0.1"},
+        {"X-Real-IP": "127.0.0.1"},
+    ],
+)
+async def test_insecure_mode_rejects_proxied_requests(monkeypatch, header):
+    """Behind a reverse proxy every client looks local, so insecure mode refuses it."""
+    monkeypatch.setenv("DASHBOARD_INSECURE_NO_AUTH", "true")
+    async for client in _client(_make_app(), client_host="127.0.0.1"):
+        assert (await client.get("/api/v1/runs", headers=header)).status_code == 401
+
+
+@pytest.mark.parametrize("host", ["[::1]", "::1"])
+def test_bracketed_ipv6_host_is_normalised(monkeypatch, host):
+    from app.config import AuthMode, Settings
+
+    monkeypatch.setenv("DASHBOARD_HOST", host)
+    monkeypatch.setenv("DASHBOARD_INSECURE_NO_AUTH", "true")
+    settings = Settings()
+    assert settings.host == "::1"
+    assert settings.validate_access_control() is AuthMode.INSECURE_LOCAL
 
 
 async def test_token_takes_precedence_over_insecure_mode(configured, monkeypatch):  # noqa: ARG001

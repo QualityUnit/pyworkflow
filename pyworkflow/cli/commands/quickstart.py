@@ -16,12 +16,16 @@ from pyworkflow.cli.utils.config_generator import (
     write_yaml_config,
 )
 from pyworkflow.cli.utils.docker_manager import (
+    REDIS_PASSWORD_VAR,
     check_docker_available,
     check_service_health,
     generate_docker_compose_content,
+    local_redis_url,
     run_docker_command,
+    stack_secret_vars,
     write_docker_compose,
 )
+from pyworkflow.cli.utils.env_file import ENV_FILE_NAME, ensure_env_secrets, shell_overrides
 from pyworkflow.cli.utils.interactive import (
     confirm,
     select,
@@ -74,7 +78,7 @@ async def process_order(order_id: str, amount: float = 99.99) -> dict:
     - Automatic retry on failures
 
     Run with:
-        pyworkflow workflows run process_order --input '{"order_id": "123", "amount": 49.99}'
+        pyworkflow workflows run process_order --args-json '{"order_id": "123", "amount": 49.99}'
     """
     validation = await validate_order(order_id)
     if not validation["valid"]:
@@ -124,7 +128,7 @@ async def send_notification(
     - Multiple notification channels
 
     Run with:
-        pyworkflow workflows run send_notification --input '{"user_id": "user-123", "message": "Hello!"}'
+        pyworkflow workflows run send_notification --args-json '{"user_id": "user-123", "message": "Hello!"}'
     """
     if channels is None:
         channels = ["email"]
@@ -313,22 +317,46 @@ def _run_quickstart(
             print_info("")
             start_docker = confirm("Start Docker services (Redis + Dashboard)?", default=True)
 
-    # 6. Create project structure
-    print_info("\nCreating project structure...")
-    _create_project_files(cwd, template)
-
-    # 7. Generate config
+    # 6. Generate config (credentials first, so a declined .env change leaves
+    # the project untouched)
     storage_path = (
         "pyworkflow_data/pyworkflow.db" if storage_type == "sqlite" else "pyworkflow_data"
     )
+
+    broker_url = "redis://localhost:6379/0"
+    result_backend = "redis://localhost:6379/1"
+    if start_docker:
+        # The Docker Redis requires a password: generate it (or reuse the one
+        # already in .env) and give it to host-run workers via the config.
+        env_path = cwd / ENV_FILE_NAME
+        secrets = ensure_env_secrets(
+            env_path,
+            stack_secret_vars(storage_type),
+            confirm=None if non_interactive else (lambda q: confirm(q, default=True)),
+        )
+        overrides = shell_overrides(secrets)
+        if overrides:
+            secrets.update(overrides)
+            print_warning(
+                f"  {', '.join(overrides)} set in your shell take precedence over "
+                f"{ENV_FILE_NAME} for docker compose; using the shell values."
+            )
+        redis_password = secrets[REDIS_PASSWORD_VAR]
+        broker_url = local_redis_url(redis_password, 0)
+        result_backend = local_redis_url(redis_password, 1)
+        print_success(f"  Credentials: {ENV_FILE_NAME} (mode 0600)")
+
+    # 7. Create project structure
+    print_info("\nCreating project structure...")
+    _create_project_files(cwd, template)
 
     yaml_content = generate_yaml_config(
         module="workflows",
         runtime="celery",
         storage_type=storage_type,
         storage_path=storage_path,
-        broker_url="redis://localhost:6379/0",
-        result_backend="redis://localhost:6379/1",
+        broker_url=broker_url,
+        result_backend=result_backend,
     )
 
     write_yaml_config(yaml_content, config_path, backup=True)
@@ -465,22 +493,29 @@ def _show_next_steps(docker_started: bool, dashboard_available: bool) -> None:
     print_info("    orders.py          (process_order workflow)")
     print_info("    notifications.py   (send_notification workflow)")
     print_info("  pyworkflow.config.yaml")
+    if docker_started:
+        print_info("  docker-compose.yml")
+        print_info(f"  {ENV_FILE_NAME}               (generated credentials)")
 
     if docker_started:
         print_info("\nServices running:")
-        print_info("  Redis:              redis://localhost:6379")
+        print_info("  Redis:              redis://localhost:6379 (password required)")
         if dashboard_available:
             print_info("  Dashboard:          http://localhost:5173")
-            print_info("  Dashboard API:      http://localhost:8585/docs")
+            print_info("  Dashboard API:      http://localhost:8585/api/v1")
+            print_info(f"  Dashboard sign-in:  use DASHBOARD_API_TOKEN from {ENV_FILE_NAME}")
+        print_info("")
+        print_info(f"  Services listen on 127.0.0.1 only; credentials are in {ENV_FILE_NAME}.")
+        print_info(f"  Keep {ENV_FILE_NAME} and pyworkflow.config.yaml out of version control.")
 
     print_info("\nNext steps:")
     print_info("")
     print_info("  1. Start a worker:")
-    print_info("     $ pyworkflow worker start")
+    print_info("     $ pyworkflow worker run")
     print_info("")
     print_info("  2. Run a workflow:")
     print_info("     $ pyworkflow workflows run process_order \\")
-    print_info('         --input \'{"order_id": "123", "amount": 49.99}\'')
+    print_info('         --args-json \'{"order_id": "123", "amount": 49.99}\'')
 
     if docker_started and dashboard_available:
         print_info("")

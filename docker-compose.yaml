@@ -1,5 +1,14 @@
 # PyWorkflow Docker Compose
-# This file showcases the different services needed to run PyWorkflow
+# This file showcases the different services needed to run PyWorkflow.
+#
+# It is a local development stack, secure by default:
+# - Passwords are required environment variables. Copy .env.example to .env,
+#   fill in random values (e.g. `openssl rand -hex 32`) and `chmod 600 .env`.
+#   `docker compose` refuses to start while any of them is missing.
+# - Every published port binds to 127.0.0.1. Docker's iptables rules bypass
+#   host firewalls such as ufw, so do not publish these ports on 0.0.0.0:
+#   Redis is the Celery broker, and anyone who can reach it can drive workers.
+# - Dashboard images are pinned to the pyworkflow release they were built from.
 
 services:
   # PostgreSQL database for workflow storage
@@ -9,11 +18,11 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     environment:
-      - POSTGRES_PASSWORD=pyworkflow
+      - POSTGRES_PASSWORD=${PYWORKFLOW_POSTGRES_PASSWORD:?set it in .env (see .env.example)}
       - POSTGRES_USER=pyworkflow
       - POSTGRES_DB=pyworkflow
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pyworkflow -d pyworkflow"]
       interval: 5s
@@ -25,37 +34,53 @@ services:
     image: redis:7-alpine
     container_name: pyworkflow-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
-    command: redis-server --save 60 1 --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command:
+      - redis-server
+      - --requirepass
+      - ${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}
+      - --save
+      - "60"
+      - "1"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    environment:
+      # redis-cli reads the password from here, keeping it off the command line
+      - REDISCLI_AUTH=${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
 
   # PyWorkflow Dashboard Backend
   pyworkflow-dashboard-backend:
-    image: yashabro/pyworkflow-dashboard-backend:0.1.17
+    image: yashabro/pyworkflow-dashboard-backend:0.4.2
     platform: linux/amd64
     container_name: pyworkflow-dashboard-backend
     working_dir: /app/project
     ports:
-      - "8585:8585"
+      - "127.0.0.1:8585:8585"
     environment:
       - PYWORKFLOW_STORAGE_TYPE=postgres
       - PYWORKFLOW_POSTGRES_HOST=postgres
       - PYWORKFLOW_POSTGRES_PORT=5432
       - PYWORKFLOW_POSTGRES_USER=pyworkflow
-      - PYWORKFLOW_POSTGRES_PASSWORD=pyworkflow
+      - PYWORKFLOW_POSTGRES_PASSWORD=${PYWORKFLOW_POSTGRES_PASSWORD:?set it in .env (see .env.example)}
       - PYWORKFLOW_POSTGRES_DATABASE=pyworkflow
       - PYWORKFLOW_MODULE=your_workflow_module
+      # All interfaces inside the container; the host side is 127.0.0.1 only
       - DASHBOARD_HOST=0.0.0.0
       - DASHBOARD_PORT=8585
+      # Required; enter the same token on the dashboard sign-in page.
+      - DASHBOARD_API_TOKEN=${DASHBOARD_API_TOKEN:?set it in .env (see .env.example)}
       - DASHBOARD_CORS_ORIGINS=["http://localhost:5173","http://localhost:3000"]
-      - PYWORKFLOW_CELERY_BROKER=redis://redis:6379/0
-      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - PYWORKFLOW_CELERY_BROKER=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/0
+      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/1
       - PYTHONPATH=/app/project
     volumes:
       - ./examples:/app/project:ro
@@ -68,11 +93,11 @@ services:
 
   # PyWorkflow Dashboard Frontend
   pyworkflow-dashboard-frontend:
-    image: yashabro/pyworkflow-dashboard-frontend:0.1.17
+    image: yashabro/pyworkflow-dashboard-frontend:0.4.2
     platform: linux/amd64
     container_name: pyworkflow-dashboard-frontend
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     environment:
       # Runtime configurable API URL (fixed in 0.1.17+)
       - VITE_API_URL=http://localhost:9999
@@ -82,7 +107,7 @@ services:
 
   # Celery worker for workflow orchestration
   celery-workflow-worker:
-    image: yashabro/pyworkflow-dashboard-backend:0.1.17
+    image: yashabro/pyworkflow-dashboard-backend:0.4.2
     platform: linux/amd64
     container_name: pyworkflow-workflow-worker
     working_dir: /app/project
@@ -92,10 +117,10 @@ services:
       - PYWORKFLOW_POSTGRES_HOST=postgres
       - PYWORKFLOW_POSTGRES_PORT=5432
       - PYWORKFLOW_POSTGRES_USER=pyworkflow
-      - PYWORKFLOW_POSTGRES_PASSWORD=pyworkflow
+      - PYWORKFLOW_POSTGRES_PASSWORD=${PYWORKFLOW_POSTGRES_PASSWORD:?set it in .env (see .env.example)}
       - PYWORKFLOW_POSTGRES_DATABASE=pyworkflow
-      - PYWORKFLOW_CELERY_BROKER=redis://redis:6379/0
-      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - PYWORKFLOW_CELERY_BROKER=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/0
+      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/1
       - PYTHONPATH=/app/project
     volumes:
       - ./examples:/app/project:ro
@@ -108,7 +133,7 @@ services:
 
   # Celery worker for step execution (scalable)
   celery-step-worker:
-    image: yashabro/pyworkflow-dashboard-backend:0.1.17
+    image: yashabro/pyworkflow-dashboard-backend:0.4.2
     platform: linux/amd64
     container_name: pyworkflow-step-worker
     working_dir: /app/project
@@ -118,10 +143,10 @@ services:
       - PYWORKFLOW_POSTGRES_HOST=postgres
       - PYWORKFLOW_POSTGRES_PORT=5432
       - PYWORKFLOW_POSTGRES_USER=pyworkflow
-      - PYWORKFLOW_POSTGRES_PASSWORD=pyworkflow
+      - PYWORKFLOW_POSTGRES_PASSWORD=${PYWORKFLOW_POSTGRES_PASSWORD:?set it in .env (see .env.example)}
       - PYWORKFLOW_POSTGRES_DATABASE=pyworkflow
-      - PYWORKFLOW_CELERY_BROKER=redis://redis:6379/0
-      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - PYWORKFLOW_CELERY_BROKER=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/0
+      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/1
       - PYTHONPATH=/app/project
     volumes:
       - ./examples:/app/project:ro
@@ -134,7 +159,7 @@ services:
 
   # Celery Beat for scheduled tasks (optional)
   celery-beat:
-    image: yashabro/pyworkflow-dashboard-backend:0.1.17
+    image: yashabro/pyworkflow-dashboard-backend:0.4.2
     platform: linux/amd64
     container_name: pyworkflow-celery-beat
     working_dir: /app/project
@@ -144,10 +169,10 @@ services:
       - PYWORKFLOW_POSTGRES_HOST=postgres
       - PYWORKFLOW_POSTGRES_PORT=5432
       - PYWORKFLOW_POSTGRES_USER=pyworkflow
-      - PYWORKFLOW_POSTGRES_PASSWORD=pyworkflow
+      - PYWORKFLOW_POSTGRES_PASSWORD=${PYWORKFLOW_POSTGRES_PASSWORD:?set it in .env (see .env.example)}
       - PYWORKFLOW_POSTGRES_DATABASE=pyworkflow
-      - PYWORKFLOW_CELERY_BROKER=redis://redis:6379/0
-      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - PYWORKFLOW_CELERY_BROKER=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/0
+      - PYWORKFLOW_CELERY_RESULT_BACKEND=redis://:${PYWORKFLOW_REDIS_PASSWORD:?set it in .env (see .env.example)}@redis:6379/1
       - PYTHONPATH=/app/project
     volumes:
       - ./examples:/app/project:ro

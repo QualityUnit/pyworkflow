@@ -21,7 +21,7 @@ When NOT to use sleep() in a step:
 - Waiting for external events - use hooks at the workflow level
 
 Prerequisites:
-    1. Start Redis: docker run -d -p 6379:6379 redis:7-alpine
+    1. Start Redis: docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
     2. Start worker: pyworkflow --module examples.celery.durable.workflows.sleep_in_step worker run
 
 Run with CLI:

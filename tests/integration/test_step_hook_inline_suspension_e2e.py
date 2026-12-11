@@ -24,7 +24,7 @@ from pyworkflow.engine.events import (
     create_hook_received_event,
 )
 from pyworkflow.primitives.resume_hook import resume_hook
-from pyworkflow.primitives.step_hook import step_hook
+from pyworkflow.primitives.step_hook import step_hook, step_hook_id
 from pyworkflow.serialization.decoder import deserialize_args
 from pyworkflow.serialization.encoder import serialize
 from pyworkflow.storage.file import FileStorageBackend
@@ -130,7 +130,7 @@ class TestInlineSuspensionFileStorage:
 
         # Crash: the answer was recorded (HOOK_RECEIVED) but the process died
         # before resuming. Record it directly, then replay from a fresh backend.
-        hook_id = "step_hook_approval_0"
+        hook_id = step_hook_id(_generate_step_id("crash_step", (), {}), "approval", 0)
         reset_config()
         storage_resume = _fresh_backend(storage_path)
         configure(storage=storage_resume, default_durable=True)

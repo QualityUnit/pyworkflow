@@ -1,5 +1,6 @@
 """PyWorkflow CLI - Manage and run durable workflows."""
 
+import os
 from typing import Optional
 
 import click
@@ -99,6 +100,7 @@ def main(
 
     # Load configuration from file
     config = load_config()
+    _export_yaml_celery_urls()
 
     # Store configuration in context for subcommands
     ctx.ensure_object(dict)
@@ -109,6 +111,39 @@ def main(
     ctx.obj["output"] = output
     ctx.obj["config"] = config
     ctx.obj["verbose"] = verbose
+
+
+def _export_yaml_celery_urls() -> None:
+    """
+    Make CLI-dispatched tasks use the broker from ``pyworkflow.config.yaml``.
+
+    ``pyworkflow worker run`` reads ``celery.broker`` from that file, but runs
+    started by the CLI are sent through the global Celery app, which only reads
+    ``PYWORKFLOW_CELERY_BROKER``. Export the file's values (environment
+    variables still take precedence) so that both sides use the same broker,
+    including the password that ``pyworkflow setup`` adds for its Redis.
+    """
+    from pyworkflow.discovery import _load_yaml_config
+
+    try:
+        yaml_config = _load_yaml_config()
+    except Exception as e:
+        # A broken config file must not break the CLI itself (e.g. --help);
+        # commands that need the config report the problem when they load it.
+        from loguru import logger
+
+        logger.debug(f"Not exporting Celery URLs from the YAML config: {e}")
+        return
+    celery_config = yaml_config.get("celery") if isinstance(yaml_config, dict) else None
+    if not isinstance(celery_config, dict):
+        return
+    for key, env_var in (
+        ("broker", "PYWORKFLOW_CELERY_BROKER"),
+        ("result_backend", "PYWORKFLOW_CELERY_RESULT_BACKEND"),
+    ):
+        value = celery_config.get(key)
+        if isinstance(value, str) and value and "\0" not in value and not os.environ.get(env_var):
+            os.environ[env_var] = value
 
 
 # Import and register commands

@@ -60,6 +60,14 @@ async def _write_token(token: str) -> None:
     (_marker_dir() / f"{run_id}.token").write_text(token)
 
 
+def _token_writer(label: str):
+    async def write(token: str) -> None:
+        run_id = token.split(":", 1)[0]
+        (_marker_dir() / f"{run_id}.{label}.token").write_text(token)
+
+    return write
+
+
 # --------------------------------------------------------------------------- steps
 
 
@@ -101,6 +109,22 @@ async def review() -> dict:
     feedback = await step_hook("review", on_created=_write_token)
     _trace("step:review:after_hook")
     return {"feedback": feedback}
+
+
+@step()
+async def approve_small() -> dict:
+    _trace("step:approve_small")
+    decision = await step_hook("approve", on_created=_token_writer("small"))
+    _trace("step:approve_small:after_hook")
+    return decision
+
+
+@step()
+async def approve_large() -> dict:
+    _trace("step:approve_large")
+    decision = await step_hook("approve", on_created=_token_writer("large"))
+    _trace("step:approve_large:after_hook")
+    return decision
 
 
 @step()
@@ -198,6 +222,12 @@ async def s_parent_inline_child() -> dict:
 async def s_step_hook() -> dict:
     _trace("wf:pass")
     return await review()
+
+
+@workflow(name="s_two_approvals", durable=True)
+async def s_two_approvals() -> dict:
+    _trace("wf:pass")
+    return {"small": await approve_small(), "large": await approve_large()}
 
 
 @workflow(name="s_force_local", durable=True)

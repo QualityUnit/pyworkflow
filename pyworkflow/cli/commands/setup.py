@@ -2,8 +2,10 @@
 
 import sys
 from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import click
+import yaml
 
 from pyworkflow.cli.output.formatters import (
     print_error,
@@ -16,9 +18,16 @@ from pyworkflow.cli.utils.config_generator import (
     find_yaml_config,
     generate_yaml_config,
     load_yaml_config,
+    mask_url_password,
+    redact_config,
     write_yaml_config,
 )
 from pyworkflow.cli.utils.docker_manager import (
+    CASSANDRA_PASSWORD_VAR,
+    LOOPBACK_HOST,
+    MYSQL_PASSWORD_VAR,
+    POSTGRES_PASSWORD_VAR,
+    REDIS_PASSWORD_VAR,
     check_docker_available,
     check_service_health,
     generate_cassandra_docker_compose_content,
@@ -26,15 +35,59 @@ from pyworkflow.cli.utils.docker_manager import (
     generate_mysql_docker_compose_content,
     generate_postgres_docker_compose_content,
     run_docker_command,
+    stack_secret_vars,
     write_docker_compose,
+)
+from pyworkflow.cli.utils.env_file import (
+    ENV_FILE_NAME,
+    ensure_env_secrets,
+    is_private,
+    shell_overrides,
+    validate_secret_input,
 )
 from pyworkflow.cli.utils.interactive import (
     confirm,
     filepath,
     input_text,
+    password,
     select,
     validate_module_path,
 )
+
+_GENERATE_HINT = "(leave empty to generate a random one)"
+
+#: Database password that earlier versions of `pyworkflow setup` used by default.
+_LEGACY_DEFAULT_PASSWORD = "pyworkflow"
+
+#: storage.<key> in pyworkflow.config.yaml -> setup's flat config key, per backend.
+_STORAGE_FIELDS: dict[str, dict[str, str]] = {
+    "postgres": {
+        "host": "postgres_host",
+        "port": "postgres_port",
+        "user": "postgres_user",
+        "password": "postgres_password",
+        "database": "postgres_database",
+    },
+    "mysql": {
+        "host": "mysql_host",
+        "port": "mysql_port",
+        "user": "mysql_user",
+        "password": "mysql_password",
+        "database": "mysql_database",
+    },
+    "dynamodb": {
+        "table_name": "dynamodb_table_name",
+        "region": "dynamodb_region",
+        "endpoint_url": "dynamodb_endpoint_url",
+    },
+    "cassandra": {
+        "contact_points": "cassandra_contact_points",
+        "port": "cassandra_port",
+        "keyspace": "cassandra_keyspace",
+        "username": "cassandra_user",
+        "password": "cassandra_password",
+    },
+}
 
 
 def _flatten_yaml_config(nested_config: dict) -> dict:
@@ -61,15 +114,37 @@ def _flatten_yaml_config(nested_config: dict) -> dict:
     """
     storage = nested_config.get("storage", {})
     celery = nested_config.get("celery", {})
+    storage_type = storage.get("type", "file")
 
-    return {
+    flat = {
         "module": nested_config.get("module"),
         "runtime": nested_config.get("runtime", "celery"),
-        "storage_type": storage.get("type", "file"),
+        "storage_type": storage_type,
         "storage_path": storage.get("base_path") or storage.get("path"),
         "broker_url": celery.get("broker", "redis://localhost:6379/0"),
         "result_backend": celery.get("result_backend", "redis://localhost:6379/1"),
     }
+
+    # Keep the backend's connection settings so that regenerating the config
+    # does not drop them.
+    for yaml_key, flat_key in _STORAGE_FIELDS.get(storage_type, {}).items():
+        value = storage.get(yaml_key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, list):
+            value = ",".join(str(item) for item in value)
+        flat[flat_key] = str(value)
+
+    password_key = f"{storage_type}_password"
+    if flat.get(password_key) == _LEGACY_DEFAULT_PASSWORD:
+        # Treat the former default as unset so that a random one is generated.
+        del flat[password_key]
+        print_warning(
+            f"  The existing configuration uses the former default {storage_type} password; "
+            "a random one will be generated. A database volume created earlier keeps the "
+            "old password until you change it in the database."
+        )
+    return flat
 
 
 @click.command(name="setup")
@@ -200,11 +275,11 @@ def _run_setup(
 
         elif choice == "view":
             # Display config
-            print_info("\nCurrent configuration:")
+            print_info("\nCurrent configuration (passwords hidden):")
             print_info("-" * 50)
-            with open(existing_config) as f:
-                for line in f:
-                    print_info(f"  {line.rstrip()}")
+            redacted = redact_config(load_yaml_config(existing_config))
+            for line in yaml.safe_dump(redacted, sort_keys=False).splitlines():
+                print_info(f"  {line}")
             print_info("-" * 50)
 
             if confirm("\nUse this configuration?"):
@@ -230,8 +305,8 @@ def _run_setup(
             "base_path": config_data.get("storage_path"),
         },
         "celery": {
-            "broker": config_data["broker_url"],
-            "result_backend": config_data["result_backend"],
+            "broker": mask_url_password(config_data["broker_url"]),
+            "result_backend": mask_url_password(config_data["result_backend"]),
         },
     }
     for line in display_config_summary(display_config):
@@ -242,8 +317,12 @@ def _run_setup(
             print_warning("Setup cancelled")
             raise click.Abort()
 
-    # 6. Write configuration file
+    # 6. Credentials for the Docker stack, then the configuration file
     print_info("\nGenerating configuration...")
+    if not skip_docker:
+        _prepare_stack_secrets(config_data, non_interactive=non_interactive)
+    else:
+        _warn_missing_db_password(config_data)
 
     # Parse Cassandra contact points from comma-separated string to list
     cassandra_contact_points = None
@@ -554,10 +633,10 @@ def _run_interactive_configuration(
     if storage_type == "postgres":
         if non_interactive:
             # Use default connection settings for non-interactive mode
+            # The password is generated (or reused from .env) during Docker setup.
             config_data["postgres_host"] = "localhost"
             config_data["postgres_port"] = "5432"
             config_data["postgres_user"] = "pyworkflow"
-            config_data["postgres_password"] = "pyworkflow"
             config_data["postgres_database"] = "pyworkflow"
         else:
             print_info("\nConfigure PostgreSQL connection:")
@@ -577,19 +656,20 @@ def _run_interactive_configuration(
                 "Database user:",
                 default="pyworkflow",
             )
-            config_data["postgres_password"] = input_text(
-                "Database password:",
-                default="pyworkflow",
+            postgres_password = password(
+                f"Database password {_GENERATE_HINT}:", validate=validate_secret_input
             )
+            if postgres_password:
+                config_data["postgres_password"] = postgres_password
 
     # MySQL connection (for mysql backend)
     elif storage_type == "mysql":
         if non_interactive:
             # Use default connection settings for non-interactive mode
+            # The passwords are generated (or reused from .env) during Docker setup.
             config_data["mysql_host"] = "localhost"
             config_data["mysql_port"] = "3306"
             config_data["mysql_user"] = "pyworkflow"
-            config_data["mysql_password"] = "pyworkflow"
             config_data["mysql_database"] = "pyworkflow"
         else:
             print_info("\nConfigure MySQL connection:")
@@ -609,10 +689,11 @@ def _run_interactive_configuration(
                 "Database user:",
                 default="pyworkflow",
             )
-            config_data["mysql_password"] = input_text(
-                "Database password:",
-                default="pyworkflow",
+            mysql_password = password(
+                f"Database password {_GENERATE_HINT}:", validate=validate_secret_input
             )
+            if mysql_password:
+                config_data["mysql_password"] = mysql_password
 
     # DynamoDB configuration
     elif storage_type == "dynamodb":
@@ -669,10 +750,11 @@ def _run_interactive_configuration(
                     "Cassandra user:",
                     default="cassandra",
                 )
-                config_data["cassandra_password"] = input_text(
-                    "Cassandra password:",
-                    default="cassandra",
+                cassandra_password = password(
+                    f"Cassandra password {_GENERATE_HINT}:", validate=validate_secret_input
                 )
+                if cassandra_password:
+                    config_data["cassandra_password"] = cassandra_password
 
     return config_data
 
@@ -697,7 +779,6 @@ def _setup_docker_infrastructure(
             postgres_host="postgres",
             postgres_port=int(config_data.get("postgres_port", "5432")),
             postgres_user=config_data.get("postgres_user", "pyworkflow"),
-            postgres_password=config_data.get("postgres_password", "pyworkflow"),
             postgres_database=config_data.get("postgres_database", "pyworkflow"),
         )
     elif storage_type == "cassandra":
@@ -706,14 +787,12 @@ def _setup_docker_infrastructure(
             cassandra_port=int(config_data.get("cassandra_port", "9042")),
             cassandra_keyspace=config_data.get("cassandra_keyspace", "pyworkflow"),
             cassandra_user=config_data.get("cassandra_user"),
-            cassandra_password=config_data.get("cassandra_password"),
         )
     elif storage_type == "mysql":
         compose_content = generate_mysql_docker_compose_content(
             mysql_host="mysql",
             mysql_port=int(config_data.get("mysql_port", "3306")),
             mysql_user=config_data.get("mysql_user", "pyworkflow"),
-            mysql_password=config_data.get("mysql_password", "pyworkflow"),
             mysql_database=config_data.get("mysql_database", "pyworkflow"),
         )
     else:
@@ -871,10 +950,12 @@ def _show_next_steps(
         elif config_data.get("storage_type") == "mysql":
             mysql_port = config_data.get("mysql_port", "3306")
             print_info(f"  • MySQL:              localhost:{mysql_port}")
-        print_info("  • Redis:              redis://localhost:6379")
+        print_info("  • Redis:              redis://localhost:6379 (password required)")
         if dashboard_available:
             print_info("  • Dashboard:          http://localhost:5173")
-            print_info("  • Dashboard API:      http://localhost:8585/docs")
+            print_info("  • Dashboard API:      http://localhost:8585/api/v1")
+            print_info(f"  • Dashboard sign-in:  use DASHBOARD_API_TOKEN from {ENV_FILE_NAME}")
+        _print_stack_security_notes()
 
     print_info("\nNext steps:")
     print_info("")
@@ -900,3 +981,108 @@ def _show_next_steps(
         print_info("  $ docker compose down")
 
     print_info("")
+
+
+def _with_local_redis_password(url: str, redis_password: str, default_db: int) -> str:
+    """
+    Add the generated password to a URL that points at the Docker Redis.
+
+    URLs for any other Redis (remote host, Sentinel, different port) are
+    returned unchanged: setup does not manage their credentials.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = 6379 if parts.port is None else parts.port
+    except ValueError:
+        host, port = None, None
+    if (
+        host is None
+        or parts.scheme != "redis"
+        or host not in ("localhost", LOOPBACK_HOST)
+        or port != 6379
+    ):
+        print_warning(
+            f"  Broker {mask_url_password(url)} is not the Docker Redis; "
+            f"leaving its credentials unchanged."
+        )
+        return url
+    # Replace only the credentials; keep host, port, database and query options.
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    path = parts.path if parts.path.strip("/") else f"/{default_db}"
+    netloc = f":{quote(redis_password, safe='')}@{hostport}"
+    return urlunsplit(parts._replace(netloc=netloc, path=path))
+
+
+def _prepare_stack_secrets(config_data: dict[str, str], non_interactive: bool) -> None:
+    """
+    Create or reuse the credentials of the Docker stack in ``.env`` (mode 0600).
+
+    Then point the broker, result backend and database settings in
+    ``config_data`` at them, so that host-run workers and the CLI authenticate.
+    """
+    storage_type = config_data["storage_type"]
+    env_path = Path.cwd() / ENV_FILE_NAME
+    provided = {
+        POSTGRES_PASSWORD_VAR: config_data.get("postgres_password"),
+        MYSQL_PASSWORD_VAR: config_data.get("mysql_password"),
+        CASSANDRA_PASSWORD_VAR: config_data.get("cassandra_password"),
+    }
+    values = ensure_env_secrets(
+        env_path,
+        stack_secret_vars(storage_type, cassandra_auth=bool(config_data.get("cassandra_user"))),
+        provided=provided,
+        confirm=None if non_interactive else (lambda question: confirm(question, default=True)),
+    )
+    print_success(f"Credentials saved: {env_path} (mode 0600)")
+    _apply_shell_overrides(values)
+
+    redis_password = values[REDIS_PASSWORD_VAR]
+    config_data["broker_url"] = _with_local_redis_password(
+        config_data["broker_url"], redis_password, default_db=0
+    )
+    config_data["result_backend"] = _with_local_redis_password(
+        config_data["result_backend"], redis_password, default_db=1
+    )
+
+    if storage_type == "postgres":
+        config_data["postgres_password"] = values[POSTGRES_PASSWORD_VAR]
+    elif storage_type == "mysql":
+        config_data["mysql_password"] = values[MYSQL_PASSWORD_VAR]
+    elif storage_type == "cassandra" and CASSANDRA_PASSWORD_VAR in values:
+        config_data["cassandra_password"] = values[CASSANDRA_PASSWORD_VAR]
+
+
+def _apply_shell_overrides(values: dict[str, str]) -> None:
+    """Use shell-exported credentials, as docker compose will, and say so."""
+    overrides = shell_overrides(values)
+    if overrides:
+        values.update(overrides)
+        print_warning(
+            f"  {', '.join(overrides)} set in your shell take precedence over "
+            f"{ENV_FILE_NAME} for docker compose; using the shell values."
+        )
+
+
+def _warn_missing_db_password(config_data: dict[str, str]) -> None:
+    """Without Docker there is no generated password; remind the user to add theirs."""
+    storage_type = config_data["storage_type"]
+    if storage_type in ("postgres", "mysql") and not config_data.get(f"{storage_type}_password"):
+        print_warning(
+            f"  No {storage_type} password configured. Add 'password' under 'storage' "
+            "in pyworkflow.config.yaml."
+        )
+
+
+def _print_stack_security_notes() -> None:
+    """Explain where the credentials live and who can reach the services."""
+    env_path = Path.cwd() / ENV_FILE_NAME
+    print_info("")
+    print_info(f"  Services listen on {LOOPBACK_HOST} only; credentials are in {ENV_FILE_NAME}.")
+    print_info(f"  Keep {ENV_FILE_NAME} and pyworkflow.config.yaml out of version control.")
+    print_warning(
+        "  This stack is for local development. Do not publish its ports on other "
+        "interfaces without adding TLS and authentication in front of it."
+    )
+    if env_path.exists() and not is_private(env_path):
+        print_warning(f"  {env_path} is readable by other users: run chmod 600 {ENV_FILE_NAME}")

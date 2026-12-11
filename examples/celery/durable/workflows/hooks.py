@@ -8,7 +8,7 @@ This example demonstrates hooks for waiting on external events with Celery worke
 - Hook tokens (run_id:hook_id:<secret>), handed to on_created once
 
 Prerequisites:
-    1. Start Redis: docker run -d -p 6379:6379 redis:7-alpine
+    1. Start Redis: docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
     2. Start worker: pyworkflow --module examples.celery.durable.07_hooks worker run
 
 Run workflow:

@@ -63,7 +63,7 @@ PyWorkflow uses Celery for distributed task execution. You need a message broker
 pip install pyworkflow-engine[redis]
 
 # Start Redis
-docker run -d -p 6379:6379 redis:7-alpine
+docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 
 # Start Celery worker(s)
 celery -A pyworkflow.celery.app worker --loglevel=info

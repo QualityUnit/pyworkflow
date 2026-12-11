@@ -1,16 +1,21 @@
 """Workflow run endpoints."""
 
+import traceback
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from loguru import logger
 
+import pyworkflow
 from app.controllers.run_controller import RunController
 from app.dependencies import get_storage
+from app.dependencies.auth import ProtectedAPIRoute
 from app.schemas.event import EventListResponse
 from app.schemas.run import RunDetailResponse, RunListResponse, StartRunRequest, StartRunResponse
+from app.services.run_service import InvalidRunArgumentsError, WorkflowSignatureError
 from pyworkflow.storage.base import StorageBackend
 
-router = APIRouter()
+router = APIRouter(route_class=ProtectedAPIRoute)
 
 
 @router.get("", response_model=RunListResponse)
@@ -72,15 +77,32 @@ async def start_run(
         StartRunResponse with run_id and workflow_name.
 
     Raises:
-        HTTPException: 404 if workflow not found, 400 for validation errors.
+        HTTPException: 404 if workflow not found, 422 if the kwargs do not fit the
+            workflow's signature or use names reserved by the engine, 500 if the
+            workflow's signature cannot be inspected, 400 for other errors
+            (details are logged, not returned).
     """
+    if pyworkflow.get_workflow(request.workflow_name) is None:
+        raise HTTPException(status_code=404, detail=f"Workflow '{request.workflow_name}' not found")
+
     controller = RunController(storage)
     try:
         return await controller.start_run(request)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except InvalidRunArgumentsError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except WorkflowSignatureError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        # Exception text can carry storage, broker or configuration details: keep it in
+        # the server log and send the client a generic message. Log a plain traceback
+        # rather than logger.exception(): loguru's default handler prints the values of
+        # local variables in every frame, which include request headers.
+        details = "".join(traceback.format_exception(exc))
+        logger.error("Failed to start a run of workflow {!r}:\n{}", request.workflow_name, details)
+        raise HTTPException(
+            status_code=400,
+            detail="Failed to start the workflow run. See the dashboard server logs for details.",
+        ) from None
 
 
 @router.get("/{run_id}", response_model=RunDetailResponse)

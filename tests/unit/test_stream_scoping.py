@@ -426,3 +426,209 @@ class TestReceivingStepIdentity:
             storage,
         )
         assert observed == [(run_b, "SB")]
+
+
+# ---------------------------------------------------------------------------
+# Scope fixed at schedule time, full receiving context, ownership
+# ---------------------------------------------------------------------------
+
+
+class TestScheduledSignalScope:
+    @pytest.mark.asyncio
+    async def test_scheduled_delivery_does_not_pick_up_ambient_scope(self, storage):
+        from datetime import UTC, datetime
+
+        from pyworkflow.streams.context import reset_stream_run_id, set_stream_run_id
+
+        seen = await TestUnscopedAndBroadcast()._register_three(storage)
+        await storage.schedule_signal(
+            stream_id="s",
+            signal_type="t",
+            payload={},
+            due_at=datetime.now(UTC),
+            stream_run_id=None,
+        )
+
+        # The consumer happens to run inside stream run B; the stored
+        # (unscoped) scope must still win.
+        token = set_stream_run_id("B")
+        try:
+            await StreamConsumer(storage)._process_scheduled_signals()
+        finally:
+            reset_stream_run_id(token)
+
+        assert seen == [("stream_step_listener_global", None)]
+
+
+class TestOnSignalContext:
+    @pytest.mark.asyncio
+    async def test_on_signal_runs_in_receiving_step_context_only(self, storage):
+        from pyworkflow.streams.context import (
+            _current_step_run_id,
+            _current_stream_id,
+            _post_return_state,
+            reset_stream_step_context,
+            set_stream_step_context,
+            terminate,
+        )
+
+        observed: dict = {}
+
+        async def on_signal(signal, ctx):
+            current = await get_current_signal()
+            observed["signal_id"] = current.signal_id if current else None
+            observed["step_run_id"] = _current_step_run_id.get()
+            observed["stream_id"] = _current_stream_id.get()
+            observed["stream_run_id"] = get_stream_run_id()
+            # Lifecycle-only state written here must not reach the caller.
+            await terminate()
+
+        @stream_step(stream="recv", signals=["t"], on_signal=on_signal)
+        async def receiver():
+            pass
+
+        await storage.register_stream_subscription(
+            "recv", "stream_step_receiver_B", ["t"], stream_run_id="B"
+        )
+
+        # Dispatch from inside another step's lifecycle (stream run A).
+        outer_signal = Signal(signal_id="outer", stream_id="other", signal_type="x")
+        tokens = set_stream_step_context(
+            step_run_id="stream_step_caller_A",
+            stream_id="other",
+            signal=outer_signal,
+            storage=storage,
+            stream_run_id="A",
+        )
+        state_token = _post_return_state.set(None)
+        try:
+            await dispatch_signal(
+                Signal(signal_id="sig_in", stream_id="recv", signal_type="t", stream_run_id="B"),
+                storage,
+            )
+            assert _post_return_state.get() is None
+            assert _current_step_run_id.get() == "stream_step_caller_A"
+            assert get_stream_run_id() == "A"
+            assert (await get_current_signal()) is outer_signal
+        finally:
+            _post_return_state.reset(state_token)
+            reset_stream_step_context(tokens)
+
+        assert observed == {
+            "signal_id": "sig_in",
+            "step_run_id": "stream_step_receiver_B",
+            "stream_id": "recv",
+            "stream_run_id": "B",
+        }
+
+    @pytest.mark.asyncio
+    async def test_owner_is_looked_up_once_per_dispatch(self, storage):
+        calls: list[str] = []
+        original = storage.get_stream_parent_run_id
+
+        async def counting(stream_id, stream_run_id):
+            calls.append(stream_run_id)
+            return await original(stream_id, stream_run_id)
+
+        storage.get_stream_parent_run_id = counting
+
+        async def on_signal(signal, ctx):
+            pass
+
+        @stream_step(stream="many", signals=["t"], on_signal=on_signal)
+        async def one():
+            pass
+
+        @stream_step(stream="many", signals=["t"], on_signal=on_signal)
+        async def two():
+            pass
+
+        await storage.register_stream_subscription("many", "stream_step_one_A", ["t"], "A")
+        await storage.register_stream_subscription("many", "stream_step_two_A", ["t"], "A")
+
+        await dispatch_signal(
+            Signal(signal_id="sig", stream_id="many", signal_type="t", stream_run_id="A"),
+            storage,
+        )
+
+        assert calls == ["A"]
+
+
+class TestAutoRegistration:
+    @pytest.mark.asyncio
+    async def test_scoped_signal_does_not_create_an_unknown_stream_run(self, storage):
+        seen: list[str] = []
+
+        async def on_signal(signal, ctx):
+            seen.append(ctx.run_id)
+
+        @stream_step(stream="reg", signals=["t"], on_signal=on_signal)
+        async def listener():
+            pass
+
+        await emit("reg", "t", {}, storage=storage, stream_run_id="ghost")
+
+        assert seen == []
+        assert await storage.get_subscription_states("reg", "ghost") == []
+
+    @pytest.mark.asyncio
+    async def test_scoped_signal_fills_in_a_missing_step_of_a_live_run(self, storage):
+        seen: list[str] = []
+
+        async def on_signal(signal, ctx):
+            seen.append(ctx.run_id)
+
+        @stream_step(stream="reg2", signals=["a"])
+        async def existing():
+            pass
+
+        @stream_step(stream="reg2", signals=["b"], on_signal=on_signal)
+        async def added_later():
+            pass
+
+        await storage.register_stream_subscription(
+            "reg2", "stream_step_existing_L", ["a"], stream_run_id="L"
+        )
+
+        await emit("reg2", "b", {}, storage=storage, stream_run_id="L")
+
+        assert seen == ["stream_step_added_later_L"]
+
+
+class TestStreamRunOwnership:
+    @pytest.mark.asyncio
+    async def test_another_workflow_run_cannot_take_over_a_stream_run(self, storage):
+        from pyworkflow.core.exceptions import FatalError
+        from pyworkflow.storage.schemas import RunStatus
+
+        @stream_workflow(name="owned_once")
+        async def owned_once():
+            pass
+
+        @stream_step(stream="owned_once", signals=["go"])
+        async def idle():
+            pass
+
+        @workflow(name="owned_once_parent")
+        async def parent(stream_run_id: str):
+            await run_stream_workflow(owned_once, stream_run_id=stream_run_id)
+
+        configure(storage=storage, default_durable=True)
+        owner = await start(parent, "shared", durable=True, storage=storage)
+        assert await storage.get_stream_parent_run_id("owned_once", "shared") == owner
+
+        with pytest.raises(FatalError, match="belongs to another workflow run"):
+            await start(parent, "shared", durable=True, storage=storage)
+
+        assert await storage.get_stream_parent_run_id("owned_once", "shared") == owner
+        failed = [r for r in storage._runs.values() if r.status == RunStatus.FAILED]
+        assert [r.run_id for r in failed] != [owner] and len(failed) == 1
+
+
+class TestEmitTyping:
+    @pytest.mark.asyncio
+    async def test_broadcast_accepts_a_runtime_bool(self, storage):
+        await TestUnscopedAndBroadcast()._register_three(storage)
+        flag: bool = True
+        result = await emit("s", "t", {}, storage=storage, broadcast=flag)
+        assert isinstance(result, list)

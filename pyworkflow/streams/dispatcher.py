@@ -113,6 +113,10 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
         f"{[s['step_run_id'] for s in waiting_steps]}"
     )
 
+    # Every recipient shares the signal's stream run, so its owner is looked
+    # up once per dispatch.
+    owner_run_id = await _lookup_owner_run_id(signal.stream_id, scope, storage)
+
     for step_info in waiting_steps:
         # Skip terminated subscriptions entirely (dispatcher contract).
         if step_info.get("status") in ("terminated", "completed"):
@@ -120,7 +124,7 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
         step_run_id = step_info["step_run_id"]
 
         try:
-            await _dispatch_to_step(signal, step_run_id, storage)
+            await _dispatch_to_step(signal, step_run_id, storage, owner_run_id=owner_run_id)
         except Exception as e:
             logger.error(
                 f"Error dispatching signal to step {step_run_id}: {e}",
@@ -144,20 +148,40 @@ def _in_scope(rows: list[dict] | None, scope: str | None) -> list[dict]:
 async def _may_auto_register(stream_id: str, scope: str | None, storage: Any) -> bool:
     """Whether the registry fallback may create subscriptions for ``scope``.
 
-    An unscoped signal on a stream that is driven by scoped stream runs must
-    not conjure up a new unscoped subscription (and run a step lifecycle with
-    the payload) just because no unscoped subscriber exists.
+    A signal must not conjure up subscriptions (and run a step lifecycle with
+    its payload) in a stream run that does not exist:
+
+    - a scoped signal only auto-registers into a stream run that already has
+      subscriptions (``run_stream_workflow`` creates them all before the body
+      runs, so this only fills in steps added to a live run);
+    - an unscoped signal never auto-registers on a stream that is driven by
+      scoped stream runs.
     """
-    if scope is not None:
-        return True
     try:
-        states = await storage.get_subscription_states(stream_id, None)
+        states = await storage.get_subscription_states(stream_id, scope)
     except NotImplementedError:
         return True
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[dispatch_signal] could not inspect subscriptions of {stream_id}: {e}")
         return False
+    if scope is not None:
+        return any(same_scope(s.get("stream_run_id"), scope) for s in states or [])
     return not any(normalize_stream_run_id(s.get("stream_run_id")) for s in states or [])
+
+
+async def _lookup_owner_run_id(stream_id: str, scope: str | None, storage: Any) -> str | None:
+    """The ``@workflow`` run that owns a stream run, as claimed by
+    ``run_stream_workflow``; ``None`` if unscoped or unknown."""
+    if scope is None:
+        return None
+    try:
+        owner = await storage.get_stream_parent_run_id(stream_id, scope)
+    except NotImplementedError:
+        return None
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[dispatch_signal] parent run lookup failed for {scope}: {e}")
+        return None
+    return str(owner) if owner else None
 
 
 async def _resolve_receiver_run_id(
@@ -169,17 +193,10 @@ async def _resolve_receiver_run_id(
     recorded by ``run_stream_workflow``; never the emitter's run. Falls back to
     the step's own ``step_run_id`` when the owner is unknown.
     """
-    if scope is not None:
-        try:
-            owner = await storage.get_stream_parent_run_id(stream_id, scope)
-        except NotImplementedError:
-            owner = None
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[dispatch_signal] parent run lookup failed for {scope}: {e}")
-            owner = None
-        if owner:
-            return str(owner)
-    return step_run_id
+    return await _lookup_owner_run_id(stream_id, scope, storage) or step_run_id
+
+
+_UNRESOLVED: Any = object()
 
 
 async def _maybe_resume_stream_parent(
@@ -240,6 +257,7 @@ async def _dispatch_to_step(
     signal: Signal,
     step_run_id: str,
     storage: Any,
+    owner_run_id: Any = _UNRESOLVED,
 ) -> None:
     """
     Dispatch a signal to a specific stream step.
@@ -248,6 +266,8 @@ async def _dispatch_to_step(
         signal: The signal to dispatch
         step_run_id: The target step's run ID
         storage: Storage backend
+        owner_run_id: Owner of the signal's stream run if already looked up
+            (``None`` = no owner); looked up here when omitted.
     """
     # Find the stream step metadata by looking up the step name
     # The step_run_id format encodes the step name
@@ -296,17 +316,33 @@ async def _dispatch_to_step(
         storage=storage,
     )
 
-    # The callback runs inside the receiving step's stream run (so emit()
-    # without an explicit target stays in that run) and under the receiving
-    # step's run identity, not the emitter's.
+    # The callback runs entirely in the receiving step's context: its stream
+    # run (so emit() without an explicit target stays in that run), its
+    # stream-step context (signal, checkpoint, step_run_id) and its run
+    # identity -- never the emitter's or a calling lifecycle's.
     scope = signal.stream_run_id
-    receiver_run_id = await _resolve_receiver_run_id(signal.stream_id, step_run_id, scope, storage)
+    if owner_run_id is _UNRESOLVED:
+        owner_run_id = await _lookup_owner_run_id(signal.stream_id, scope, storage)
+    receiver_run_id = owner_run_id or step_run_id
 
     from pyworkflow.context import reset_context, set_context
     from pyworkflow.context.local import LocalContext
-    from pyworkflow.streams.context import reset_stream_run_id, set_stream_run_id
+    from pyworkflow.streams.context import (
+        _post_return_state,
+        reset_stream_step_context,
+        set_stream_step_context,
+    )
 
-    scope_token = set_stream_run_id(scope)
+    step_ctx_tokens = set_stream_step_context(
+        step_run_id=step_run_id,
+        stream_id=signal.stream_id,
+        signal=validated_signal,
+        storage=storage,
+        stream_run_id=scope,
+    )
+    # terminate()/suspend()/set_result() belong to lifecycles; inside
+    # on_signal they must not leak into a calling lifecycle's state.
+    state_token = _post_return_state.set(None)
     wf_ctx_token = set_context(
         LocalContext(
             run_id=receiver_run_id,
@@ -328,7 +364,9 @@ async def _dispatch_to_step(
         with contextlib.suppress(Exception):
             reset_context(wf_ctx_token)
         with contextlib.suppress(Exception):
-            reset_stream_run_id(scope_token)
+            _post_return_state.reset(state_token)
+        with contextlib.suppress(Exception):
+            reset_stream_step_context(step_ctx_tokens)
 
     # Acknowledge signal
     await storage.acknowledge_signal(signal.signal_id, step_run_id)

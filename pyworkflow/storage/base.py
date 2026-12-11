@@ -25,6 +25,17 @@ from pyworkflow.storage.schemas import (
 UNSCOPED_STREAM_RUN_ID = "__none__"
 
 
+def scope_from_storage(value: Any) -> str | None:
+    """Map a stored ``stream_run_id`` to its API value (``None`` = unscoped).
+
+    Backends call this on every ``stream_run_id`` they return so the
+    ``UNSCOPED_STREAM_RUN_ID`` placeholder never leaks to callers.
+    """
+    if value is None or value == "" or value == UNSCOPED_STREAM_RUN_ID:
+        return None
+    return str(value)
+
+
 class StorageBackend(ABC):
     """
     Abstract base class for workflow storage backends.
@@ -36,6 +47,13 @@ class StorageBackend(ABC):
 
     All methods are async to support both sync and async backends.
     """
+
+    #: Whether the backend stores ``stream_run_id`` on stream subscriptions
+    #: and can therefore keep stream runs isolated. Backends that set this to
+    #: ``False`` only support unscoped streams: they refuse scoped
+    #: subscriptions, and ``emit(..., broadcast=True)`` publishes a single
+    #: unscoped signal on them.
+    supports_scoped_stream_subscriptions: bool = True
 
     # Workflow Run Operations
 
@@ -864,7 +882,9 @@ class StorageBackend(ABC):
             signal_types: List of signal types to subscribe to
             stream_run_id: Stream run the subscription belongs to, or ``None``
                 for an unscoped subscription. Backends must persist it: it
-                is the isolation boundary between stream runs.
+                is the isolation boundary between stream runs. Registering an
+                existing ``(stream_id, step_run_id)`` again must keep the
+                subscription's original scope.
 
         Raises:
             NotImplementedError: If backend doesn't support streams, or (for a
@@ -949,7 +969,11 @@ class StorageBackend(ABC):
     ) -> None:
         """Record (parent_run_id, parent_hook_token) for a stream run so the
         stream-step dispatcher can resume the parent @workflow via resume_hook()
-        once the stream reaches a terminal aggregate state."""
+        once the stream reaches a terminal aggregate state.
+
+        Must not change the owner of a stream run that another
+        ``parent_run_id`` has already claimed (see
+        :meth:`set_stream_parent_run_id`)."""
         raise NotImplementedError("This storage backend does not support streams")
 
     async def get_stream_parent_link(
@@ -965,12 +989,22 @@ class StorageBackend(ABC):
         stream_id: str,
         stream_run_id: str,
         parent_run_id: str,
-    ) -> None:
-        """Record the @workflow run that owns a stream run.
+    ) -> str | None:
+        """Claim a stream run for the @workflow run that drives it.
 
-        Written by ``run_stream_workflow`` before the stream body runs (the
-        hook token for :meth:`set_stream_parent_link` does not exist yet).
-        The dispatcher runs the stream run's steps under this identity.
+        Written by ``run_stream_workflow`` after the stream run's
+        subscriptions exist and before the stream body runs (the hook token
+        for :meth:`set_stream_parent_link` does not exist yet). The
+        dispatcher runs the stream run's steps under this identity.
+
+        First writer wins: the owner is set atomically only if none is
+        recorded yet, and is never changed afterwards.
+
+        Returns:
+            The owner recorded for the stream run after the claim (equal to
+            ``parent_run_id`` if the claim succeeded or was already held),
+            or ``None`` if nothing could be recorded (no subscriptions).
+
         Optional: backends that don't implement it make steps run under
         their own ``step_run_id``.
         """

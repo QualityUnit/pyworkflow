@@ -17,7 +17,7 @@ from typing import Any
 import aiosqlite
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend, scope_from_storage
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -184,6 +184,9 @@ class SQLiteStorageBackend(StorageBackend):
     All workflow data is stored in a single SQLite database file with proper
     indexes for efficient querying.
     """
+
+    # Subscriptions do not persist stream_run_id: unscoped streams only.
+    supports_scoped_stream_subscriptions = False
 
     def __init__(self, db_path: str = "./pyworkflow_data/pyworkflow.db"):
         """
@@ -1576,7 +1579,7 @@ class SQLiteStorageBackend(StorageBackend):
                 "published_at": row[4],
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows
@@ -1644,7 +1647,7 @@ class SQLiteStorageBackend(StorageBackend):
                 "published_at": row[4],
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows
@@ -1811,7 +1814,7 @@ class SQLiteStorageBackend(StorageBackend):
                 "published_at": row[4],
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows

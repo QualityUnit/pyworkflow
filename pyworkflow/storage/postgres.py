@@ -25,7 +25,7 @@ from loguru import logger
 
 from pyworkflow.engine.events import Event, EventType
 from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID as _UNSCOPED_STREAM_RUN_ID
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import StorageBackend, scope_from_storage
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -1980,7 +1980,7 @@ class PostgresStorageBackend(StorageBackend):
                 "published_at": row["published_at"].isoformat() if row["published_at"] else None,
                 "sequence": row["sequence"],
                 "source_run_id": row["source_run_id"],
-                "stream_run_id": row.get("stream_run_id"),
+                "stream_run_id": scope_from_storage(row.get("stream_run_id")),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows
@@ -2065,7 +2065,7 @@ class PostgresStorageBackend(StorageBackend):
                 "published_at": (row["published_at"].isoformat() if row["published_at"] else None),
                 "sequence": row["sequence"],
                 "source_run_id": row["source_run_id"],
-                "stream_run_id": row.get("stream_run_id"),
+                "stream_run_id": scope_from_storage(row.get("stream_run_id")),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows
@@ -2094,7 +2094,7 @@ class PostgresStorageBackend(StorageBackend):
                     (stream_id, step_run_id, signal_types, status, stream_run_id, created_at)
                 VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (stream_id, step_run_id)
-                DO UPDATE SET signal_types = $3, status = $4, stream_run_id = $5
+                DO UPDATE SET signal_types = $3, status = $4
                 """,
                 stream_id,
                 step_run_id,
@@ -2136,11 +2136,13 @@ class PostgresStorageBackend(StorageBackend):
         the stream reaches a terminal aggregate state."""
         pool = await self._get_pool()
         async with pool.acquire() as conn:
+            # Never re-assigns a stream run that another run already owns.
             await conn.execute(
                 """
                 UPDATE stream_subscriptions
                    SET parent_run_id = $3, parent_hook_token = $4
                  WHERE stream_id = $1 AND stream_run_id = $2
+                   AND (parent_run_id IS NULL OR parent_run_id = $3)
                 """,
                 stream_id,
                 stream_run_id,
@@ -2176,8 +2178,13 @@ class PostgresStorageBackend(StorageBackend):
         stream_id: str,
         stream_run_id: str,
         parent_run_id: str,
-    ) -> None:
-        """Record the @workflow run that owns a stream run (before its hook exists)."""
+    ) -> str | None:
+        """Claim a stream run for a @workflow run (first writer wins).
+
+        Concurrent claimers serialize on the subscription row locks; the
+        loser's ``UPDATE`` re-checks ``parent_run_id IS NULL`` and matches
+        nothing, so the owner is never overwritten.
+        """
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             await conn.execute(
@@ -2185,11 +2192,13 @@ class PostgresStorageBackend(StorageBackend):
                 UPDATE stream_subscriptions
                    SET parent_run_id = $3
                  WHERE stream_id = $1 AND stream_run_id = $2
+                   AND parent_run_id IS NULL
                 """,
                 stream_id,
                 stream_run_id,
                 parent_run_id,
             )
+        return await self.get_stream_parent_run_id(stream_id, stream_run_id)
 
     async def get_stream_parent_run_id(
         self,
@@ -2247,7 +2256,7 @@ class PostgresStorageBackend(StorageBackend):
                 "stream_id": row["stream_id"],
                 "step_run_id": row["step_run_id"],
                 "status": row["status"],
-                "stream_run_id": row["stream_run_id"],
+                "stream_run_id": scope_from_storage(row["stream_run_id"]),
                 "result": json.loads(row["result"]) if row["result"] else None,
             }
             for row in rows
@@ -2312,7 +2321,7 @@ class PostgresStorageBackend(StorageBackend):
                 "signal_type": row["signal_type"],
                 "payload": json.loads(row["payload"]) if row["payload"] else {},
                 "due_at": row["due_at"],
-                "stream_run_id": row["stream_run_id"],
+                "stream_run_id": scope_from_storage(row["stream_run_id"]),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows
@@ -2372,7 +2381,7 @@ class PostgresStorageBackend(StorageBackend):
                         "signal_types": signal_types,
                         "status": row["status"],
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-                        "stream_run_id": row["stream_run_id"],
+                        "stream_run_id": scope_from_storage(row["stream_run_id"]),
                     }
                 )
         return result
@@ -2421,7 +2430,7 @@ class PostgresStorageBackend(StorageBackend):
                         "signal_types": signal_types,
                         "status": row["status"],
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-                        "stream_run_id": row["stream_run_id"],
+                        "stream_run_id": scope_from_storage(row["stream_run_id"]),
                     }
                 )
         return result
@@ -2515,7 +2524,7 @@ class PostgresStorageBackend(StorageBackend):
                 "published_at": row["published_at"].isoformat() if row["published_at"] else None,
                 "sequence": row["sequence"],
                 "source_run_id": row["source_run_id"],
-                "stream_run_id": row.get("stream_run_id"),
+                "stream_run_id": scope_from_storage(row.get("stream_run_id")),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows

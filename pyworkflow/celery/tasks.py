@@ -3263,7 +3263,7 @@ def dispatch_stream_signal_task(
 )
 def drain_scheduled_signals_task(self: SingletonWorkflowTask) -> dict[str, Any]:
     """Periodic task: deliver any due rows from the ``scheduled_signals``
-    table by calling :func:`pyworkflow.streams.emit.emit`. Replaces the
+    table by calling :func:`pyworkflow.streams.emit.emit_with_scope`. Replaces the
     in-process poller that previously ran inside ``run_stream_workflow``."""
     from pyworkflow.celery.app import _configure_worker_logging
     from pyworkflow.config import get_config
@@ -3276,7 +3276,7 @@ def drain_scheduled_signals_task(self: SingletonWorkflowTask) -> dict[str, Any]:
         return {"delivered": 0, "skipped": True}
 
     async def _drain() -> int:
-        from pyworkflow.streams.emit import emit
+        from pyworkflow.streams.emit import emit_with_scope
 
         try:
             due = await storage.fetch_due_scheduled_signals(datetime.now(UTC), limit=100)
@@ -3285,7 +3285,8 @@ def drain_scheduled_signals_task(self: SingletonWorkflowTask) -> dict[str, Any]:
         delivered = 0
         for row in due or []:
             try:
-                await emit(
+                # Deliver with the scope fixed at schedule time.
+                await emit_with_scope(
                     stream_id=row["stream_id"],
                     signal_type=row["signal_type"],
                     payload=row.get("payload") or {},

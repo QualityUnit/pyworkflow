@@ -16,7 +16,7 @@ from typing import Any
 import aiomysql
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend, scope_from_storage
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -201,6 +201,9 @@ class MySQLStorageBackend(StorageBackend):
     All workflow data is stored in a MySQL database with proper
     indexes for efficient querying and connection pooling for performance.
     """
+
+    # Subscriptions do not persist stream_run_id: unscoped streams only.
+    supports_scoped_stream_subscriptions = False
 
     def __init__(
         self,
@@ -1718,7 +1721,7 @@ class MySQLStorageBackend(StorageBackend):
                 "published_at": row[4].isoformat() if row[4] else None,
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows
@@ -1873,7 +1876,7 @@ class MySQLStorageBackend(StorageBackend):
                 "published_at": row[4].isoformat() if row[4] else None,
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows

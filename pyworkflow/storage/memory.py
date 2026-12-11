@@ -806,6 +806,10 @@ class InMemoryStorageBackend(StorageBackend):
         """Register a stream step's subscription to signal types."""
         with self._lock:
             key = (stream_id, step_run_id)
+            existing = self._subscriptions.get(key)
+            if existing is not None:
+                # A subscription never moves to another stream run.
+                stream_run_id = existing.get("stream_run_id")
             self._subscriptions[key] = {
                 "stream_id": stream_id,
                 "step_run_id": step_run_id,
@@ -942,10 +946,10 @@ class InMemoryStorageBackend(StorageBackend):
         stream_id: str,
         stream_run_id: str,
         parent_run_id: str,
-    ) -> None:
-        """Record the @workflow run that owns a stream run."""
+    ) -> str | None:
+        """Claim a stream run for a @workflow run (first writer wins)."""
         with self._lock:
-            self._stream_parent_runs[(stream_id, stream_run_id)] = parent_run_id
+            return self._stream_parent_runs.setdefault((stream_id, stream_run_id), parent_run_id)
 
     async def get_stream_parent_run_id(
         self,

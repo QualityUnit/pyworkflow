@@ -30,7 +30,7 @@ from typing import Any
 
 from loguru import logger
 
-from pyworkflow.core.exceptions import SuspensionSignal
+from pyworkflow.core.exceptions import FatalError, SuspensionSignal
 from pyworkflow.streams.context import reset_stream_run_id, set_stream_run_id
 from pyworkflow.streams.dispatcher import _ensure_subscriptions_from_registry
 from pyworkflow.streams.registry import get_steps_for_stream
@@ -126,11 +126,15 @@ async def _ensure_all_subscriptions(stream_name: str, storage: Any, stream_run_i
             )
 
 
-async def _record_parent_run(stream_name: str, stream_run_id: str, storage: Any) -> None:
-    """Record which @workflow run owns this stream run.
+async def _claim_stream_run(stream_name: str, stream_run_id: str, storage: Any) -> None:
+    """Claim this stream run for the current @workflow run.
 
-    The dispatcher runs this stream run's steps under that identity. Done
-    before init/body so the very first dispatch already sees it.
+    The owner is recorded first-writer-wins and never changes; the
+    dispatcher runs this stream run's steps under that identity. A workflow
+    run that is not the owner may not drive, resume or read the stream run.
+
+    Raises:
+        FatalError: The stream run is owned by another workflow run.
     """
     try:
         from pyworkflow.context import get_context, has_context
@@ -143,11 +147,17 @@ async def _record_parent_run(stream_name: str, stream_run_id: str, storage: Any)
     if not parent_run_id:
         return
     try:
-        await storage.set_stream_parent_run_id(stream_name, stream_run_id, parent_run_id)
+        owner = await storage.set_stream_parent_run_id(stream_name, stream_run_id, parent_run_id)
     except NotImplementedError:
-        pass
+        return
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"[run_stream_workflow] failed to record parent run: {e}")
+        logger.warning(f"[run_stream_workflow] failed to claim stream run: {e}")
+        return
+    if owner and owner != parent_run_id:
+        raise FatalError(
+            f"Stream run {stream_run_id!r} of stream {stream_name!r} belongs to "
+            "another workflow run; use a stream_run_id that is unique to this run."
+        )
 
 
 async def run_stream_workflow(
@@ -187,6 +197,11 @@ async def run_stream_workflow(
         )
         return StreamWorkflowResult(status="completed")
 
+    if states:
+        # Existing stream run (replay, resume, or a reused stream_run_id):
+        # only its owner may drive it or read its results.
+        await _claim_stream_run(stream_name, stream_run_id, storage)
+
     aggregate, suspended_ids = _compute_aggregate(states)
 
     if aggregate == "completed":
@@ -219,7 +234,10 @@ async def run_stream_workflow(
     # this stream_run_id, to be safe across cold replays.
     if not states:
         await _ensure_all_subscriptions(stream_name, storage, stream_run_id)
-        await _record_parent_run(stream_name, stream_run_id, storage)
+        # Claimed after the subscriptions exist (the owner is stored on them)
+        # and before init/body, so the first dispatch already sees the owner
+        # and a concurrent second claimer fails here instead of running.
+        await _claim_stream_run(stream_name, stream_run_id, storage)
         # init and the body run inside this stream run, so emit() calls
         # without an explicit target are delivered to this stream run only.
         scope_token = set_stream_run_id(stream_run_id)

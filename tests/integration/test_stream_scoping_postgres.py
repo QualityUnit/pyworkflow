@@ -130,3 +130,39 @@ async def test_unscoped_and_broadcast(storage):
     signals = await emit(stream, "t", {}, storage=storage, broadcast=True)
     assert sorted(s.stream_run_id for s in signals) == ["A", "B"]
     assert sorted(seen) == [("sub_a", "A"), ("sub_b", "B")]
+
+
+@pytest.mark.asyncio
+async def test_stream_run_owner_is_claimed_once(storage):
+    import asyncio
+
+    stream = f"owned_{uuid.uuid4().hex[:8]}"
+    for step in ("one", "two"):
+        await storage.register_stream_subscription(
+            stream, f"stream_step_{step}_R", ["t"], stream_run_id="R"
+        )
+
+    # Concurrent claimers: exactly one wins, and every claimer sees it.
+    owners = await asyncio.gather(
+        *(storage.set_stream_parent_run_id(stream, "R", f"run_{i}") for i in range(8))
+    )
+    assert len(set(owners)) == 1
+    winner = owners[0]
+    assert await storage.get_stream_parent_run_id(stream, "R") == winner
+
+    # A later claim or hook link by another run does not reassign the owner.
+    assert await storage.set_stream_parent_run_id(stream, "R", "run_late") == winner
+    await storage.set_stream_parent_link(stream, "R", "run_late", "tok_late")
+    assert await storage.get_stream_parent_link(stream, "R") in (None, (winner, None))
+    await storage.set_stream_parent_link(stream, "R", winner, "tok_owner")
+    assert await storage.get_stream_parent_link(stream, "R") == (winner, "tok_owner")
+
+    # Re-registering a subscription never moves it to another stream run.
+    await storage.register_stream_subscription(
+        stream, "stream_step_one_R", ["t"], stream_run_id="OTHER"
+    )
+    states = await storage.get_subscription_states(stream, "R")
+    assert sorted(s["step_run_id"] for s in states) == [
+        "stream_step_one_R",
+        "stream_step_two_R",
+    ]

@@ -22,7 +22,7 @@ from cassandra.cluster import Cluster, Session
 from cassandra.query import BatchStatement, SimpleStatement
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend, scope_from_storage
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -60,6 +60,9 @@ class CassandraStorageBackend(StorageBackend):
     Events use TIMEUUID for natural time-based ordering.
     List queries use time-bucketed partitions to avoid hot partitions.
     """
+
+    # Subscriptions do not persist stream_run_id: unscoped streams only.
+    supports_scoped_stream_subscriptions = False
 
     def __init__(
         self,
@@ -2128,14 +2131,16 @@ class CassandraStorageBackend(StorageBackend):
             stream_run_id = UNSCOPED_STREAM_RUN_ID
         now = datetime.now(UTC)
 
-        # Get next sequence number (scoped per stream_run_id)
+        # Get next sequence number (scoped per stream_run_id). The partition
+        # key is (stream_id, stream_run_id), so both must be restricted.
         run_key = stream_run_id
         row = session.execute(
             SimpleStatement(
-                "SELECT MAX(sequence) AS max_seq FROM signals WHERE stream_run_id = %s",
+                "SELECT MAX(sequence) AS max_seq FROM signals "
+                "WHERE stream_id = %s AND stream_run_id = %s",
                 consistency_level=self.read_consistency,
             ),
-            (run_key,),
+            (stream_id, run_key),
         ).one()
 
         seq = (row.max_seq + 1) if row and row.max_seq is not None else 0
@@ -2188,7 +2193,7 @@ class CassandraStorageBackend(StorageBackend):
                 "published_at": row.published_at.isoformat() if row.published_at else None,
                 "sequence": row.sequence,
                 "source_run_id": row.source_run_id,
-                "stream_run_id": row.stream_run_id,
+                "stream_run_id": scope_from_storage(row.stream_run_id),
                 "metadata": json.loads(row.metadata) if row.metadata else {},
             }
             for row in rows
@@ -2318,15 +2323,20 @@ class CassandraStorageBackend(StorageBackend):
         if not signal_types:
             return []
 
-        # Get all signals for the stream
-        signals = session.execute(
-            SimpleStatement(
-                "SELECT signal_id, stream_id, signal_type, payload, published_at, "
-                "sequence, source_run_id, metadata FROM signals "
-                "WHERE stream_id = %s ORDER BY sequence ASC",
-                consistency_level=self.read_consistency,
+        # Get all signals for the stream, across its stream runs. The
+        # partition key is (stream_id, stream_run_id), so this needs ALLOW
+        # FILTERING and cannot ORDER BY; rows are sorted below.
+        signals = sorted(
+            session.execute(
+                SimpleStatement(
+                    "SELECT signal_id, stream_id, signal_type, payload, published_at, "
+                    "sequence, source_run_id, stream_run_id, metadata FROM signals "
+                    "WHERE stream_id = %s ALLOW FILTERING",
+                    consistency_level=self.read_consistency,
+                ),
+                (stream_id,),
             ),
-            (stream_id,),
+            key=lambda sig: sig.sequence,
         )
 
         pending = []
@@ -2354,6 +2364,7 @@ class CassandraStorageBackend(StorageBackend):
                         "published_at": sig.published_at.isoformat() if sig.published_at else None,
                         "sequence": sig.sequence,
                         "source_run_id": sig.source_run_id,
+                        "stream_run_id": scope_from_storage(sig.stream_run_id),
                         "metadata": json.loads(sig.metadata) if sig.metadata else {},
                     }
                 )

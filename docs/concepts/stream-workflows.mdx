@@ -134,10 +134,25 @@ await emit("order_pipeline", "order.cancelled", {"order_id": oid},
 await emit("order_pipeline", "config.reloaded", {}, broadcast=True)
 ```
 
-Stream steps run under the identity of the `@workflow` run that owns their stream run (`get_context().run_id`), never under the identity of whoever emitted the signal.
+Stream steps run under the identity of the `@workflow` run that owns their stream run (`get_context().run_id`), never under the identity of whoever emitted the signal. An `on_signal` callback likewise runs entirely in the receiving step's context: its stream run, its signal and checkpoint, and its owner's identity.
+
+### Ownership
+
+The first `@workflow` run that calls `run_stream_workflow()` for a `stream_run_id` becomes its owner. The owner is recorded once and never changes. Any other workflow run that calls `run_stream_workflow()` with the same `stream_run_id` fails with `FatalError` instead of driving, resuming or reading that stream run. Use a `stream_run_id` that is unique to the owning run, such as one derived from your job or tenant ID.
+
+A signal emitted to a `stream_run_id` that has no subscriptions yet is stored, but it does not create a stream run or run any step. Emit to a stream run once `run_stream_workflow()` has started it, or emit from its body or `init`.
+
+Scheduled signals keep the scope that was resolved when `schedule_signal()` was called. Delivering them never picks up a different stream run.
 
 <Warning>
   **Upgrading from 0.4.2 or earlier.** Before this change, an `emit()` without a resolvable `stream_run_id` was delivered to the waiting steps of *every* stream run on that stream. Emits from the stream body, `init` and `on_signal` are now scoped to their own stream run automatically, so the documented patterns need no changes. Code outside a stream run that relied on the fan-out (for example, an external producer emitting without `stream_run_id` to reach running streams) must now pass `stream_run_id=...` for a single run or `broadcast=True` for all of them. Otherwise the signal reaches only unscoped subscriptions, and the dispatcher logs a warning saying so.
+
+  **Roll out to every worker before relying on isolation.** Isolation is enforced by the worker that dispatches a signal, so a mixed fleet behaves like this:
+
+  - An older worker that dispatches an unscoped signal still delivers it to every stream run.
+  - A body or `init` running on an older worker emits without a scope. A newer dispatcher delivers that signal only to unscoped subscriptions, so the stream run waits.
+
+  Upgrade all workers that run workflows or consume stream dispatch tasks together. Drain or stop the older workers first, and avoid starting new stream runs during the cutover. If a stream run was started on an older worker and is waiting for its first signal, re-emit that signal with an explicit `stream_run_id`. Do this only once you have confirmed that the original was not delivered.
 </Warning>
 
 ### Signature
@@ -225,13 +240,15 @@ Any value a step published via `await set_result(...)` in its lifecycle body is 
 Stream workflows are fully supported on:
 
 - **PostgreSQL** — the primary target (migrations v5/v6/v7 add the required columns)
-- **Citus** — inherits from Postgres, with reference-table distribution
+- **Citus** — inherits from Postgres (`stream_subscriptions` is distributed by `stream_id`)
 - **InMemory** — for unit tests
 
 The other backends do not support `run_stream_workflow()`, but keep signals isolated in the parts of the stream API they do implement:
 
-- **File** and **DynamoDB** store each subscription's `stream_run_id` and match it exactly.
-- **SQLite**, **MySQL** and **Cassandra** have no `stream_run_id` column for subscriptions. They support unscoped streams only and refuse scoped subscriptions (`NotImplementedError`), so a scoped signal is never delivered to a subscription of another stream run.
+- **File** and **DynamoDB** store each subscription's `stream_run_id` and match it exactly. They cannot list a stream's runs, so `emit(..., broadcast=True)` raises `NotImplementedError` on them; emit to each stream run with `stream_run_id=...` instead.
+- **SQLite**, **MySQL** and **Cassandra** have no `stream_run_id` column for subscriptions. They support unscoped streams only and refuse scoped subscriptions (`NotImplementedError`), so a scoped signal is never delivered to a subscription of another stream run. On them, `broadcast=True` publishes a single unscoped signal.
+
+Every backend returns `stream_run_id=None` for unscoped signals in signal history and pending-signal results.
 
 Use Postgres/Citus for production stream workflows.
 

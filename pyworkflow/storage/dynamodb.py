@@ -1883,6 +1883,7 @@ class DynamoDBStorageBackend(StorageBackend):
                             "published_at": item["published_at"],
                             "sequence": int(item["sequence"]),
                             "source_run_id": item.get("source_run_id") or None,
+                            "stream_run_id": item.get("stream_run_id") or None,
                             "metadata": json.loads(item.get("metadata", "{}")),
                         }
                     )

@@ -78,7 +78,7 @@ class StreamConsumer:
         """Scan for due scheduled signals and emit them."""
         from datetime import UTC, datetime
 
-        from pyworkflow.streams.emit import emit
+        from pyworkflow.streams.emit import emit_with_scope
 
         fetch = getattr(self._storage, "fetch_due_scheduled_signals", None)
         mark = getattr(self._storage, "mark_scheduled_signal_delivered", None)
@@ -92,7 +92,9 @@ class StreamConsumer:
 
         for row in due:
             try:
-                await emit(
+                # The scope was fixed when the signal was scheduled; never
+                # let the consumer's own context widen or change it.
+                await emit_with_scope(
                     stream_id=row["stream_id"],
                     signal_type=row["signal_type"],
                     payload=row.get("payload") or {},

@@ -10,6 +10,7 @@ async def test_default_startup_has_healthy_file_storage(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PYWORKFLOW_STORAGE_TYPE", raising=False)
     monkeypatch.delenv("PYWORKFLOW_STORAGE_BACKEND", raising=False)
+    monkeypatch.setenv("DASHBOARD_API_TOKEN", "startup-test-token-0123456789abcdef")
     pyworkflow.reset_config()
 
     from app.dependencies.storage import get_storage, reset_storage_cache

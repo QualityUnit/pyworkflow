@@ -8,7 +8,8 @@ import {
 } from '@tanstack/react-query'
 import { RouterProvider, createRouter } from '@tanstack/react-router'
 import { toast } from 'sonner'
-import { useAuthStore } from '@/stores/auth-store'
+import { ApiError } from '@/api/client'
+import { clearApiToken } from '@/lib/auth-token'
 import { handleServerError } from '@/lib/handle-server-error'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
@@ -29,8 +30,9 @@ const queryClient = new QueryClient({
         if (failureCount > 3 && import.meta.env.PROD) return false
 
         return !(
-          error instanceof AxiosError &&
-          [401, 403].includes(error.response?.status ?? 0)
+          (error instanceof AxiosError &&
+            [401, 403].includes(error.response?.status ?? 0)) ||
+          (error instanceof ApiError && [401, 403].includes(error.status))
         )
       },
       refetchOnWindowFocus: import.meta.env.PROD,
@@ -39,6 +41,11 @@ const queryClient = new QueryClient({
     mutations: {
       onError: (error) => {
         handleServerError(error)
+
+        if (error instanceof ApiError && error.status === 401) {
+          const redirect = `${router.history.location.href}`
+          router.navigate({ to: '/sign-in', search: { redirect } })
+        }
 
         if (error instanceof AxiosError) {
           if (error.response?.status === 304) {
@@ -50,13 +57,13 @@ const queryClient = new QueryClient({
   },
   queryCache: new QueryCache({
     onError: (error) => {
+      if (error instanceof ApiError && error.status === 401) {
+        toast.error('The API token was rejected. Please sign in again.')
+        clearApiToken()
+        const redirect = `${router.history.location.href}`
+        router.navigate({ to: '/sign-in', search: { redirect } })
+      }
       if (error instanceof AxiosError) {
-        if (error.response?.status === 401) {
-          toast.error('Session expired!')
-          useAuthStore.getState().auth.reset()
-          const redirect = `${router.history.location.href}`
-          router.navigate({ to: '/sign-in', search: { redirect } })
-        }
         if (error.response?.status === 500) {
           toast.error('Internal Server Error!')
           // Only navigate to error page in production to avoid disrupting HMR in development

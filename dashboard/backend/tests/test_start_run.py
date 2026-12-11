@@ -86,13 +86,21 @@ def storage():
         pyworkflow.reset_config()
 
 
+API_TOKEN = "start-run-test-token-0123456789abcdef"
+
+
 @pytest.fixture
-async def client(storage):
+async def client(storage, monkeypatch):
     from app.server import create_app
 
+    monkeypatch.setenv("DASHBOARD_API_TOKEN", API_TOKEN)
     app = create_app()
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"Authorization": f"Bearer {API_TOKEN}"},
+    ) as c:
         yield c
 
 

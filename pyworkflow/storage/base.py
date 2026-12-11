@@ -884,7 +884,10 @@ class StorageBackend(ABC):
                 for an unscoped subscription. Backends must persist it: it
                 is the isolation boundary between stream runs. Registering an
                 existing ``(stream_id, step_run_id)`` again must keep the
-                subscription's original scope.
+                subscription's original scope, and must change nothing if
+                that subscription belongs to a different stream run. A
+                subscription added to a stream run that already has an owner
+                (see :meth:`set_stream_parent_run_id`) belongs to that owner.
 
         Raises:
             NotImplementedError: If backend doesn't support streams, or (for a
@@ -982,6 +985,31 @@ class StorageBackend(ABC):
         stream_run_id: str,
     ) -> tuple[str, str] | None:
         """Return the (parent_run_id, parent_hook_token) recorded for a stream run."""
+        raise NotImplementedError("This storage backend does not support streams")
+
+    async def create_stream_run(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+        subscriptions: list[tuple[str, list[str]]],
+    ) -> tuple[str | None, bool]:
+        """Atomically create a stream run, owned by ``parent_run_id``.
+
+        If the stream run has no subscriptions yet, registers one waiting
+        subscription per ``(step_run_id, signal_types)`` already owned by
+        ``parent_run_id``, so no signal can be dispatched into the stream run
+        before its owner is recorded. If it already has subscriptions,
+        creates nothing.
+
+        Returns:
+            ``(owner, created)``: the stream run's owner after the call
+            (``None`` if an existing stream run has none recorded) and
+            whether this call created the stream run.
+
+        Optional: without it, ``run_stream_workflow`` registers the
+        subscriptions and then claims the stream run in two steps.
+        """
         raise NotImplementedError("This storage backend does not support streams")
 
     async def set_stream_parent_run_id(

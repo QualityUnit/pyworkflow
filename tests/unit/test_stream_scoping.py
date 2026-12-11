@@ -594,6 +594,66 @@ class TestAutoRegistration:
 
         assert seen == ["stream_step_added_later_L"]
 
+    @pytest.mark.asyncio
+    async def test_registry_fallback_does_not_reopen_a_completed_stream_run(self, storage):
+        seen = []
+
+        async def on_signal(signal, ctx):
+            seen.append(ctx.run_id)
+
+        @stream_step(stream="closed_scope", signals=["new"], on_signal=on_signal)
+        async def added_later():
+            pass
+
+        await storage.register_stream_subscription("closed_scope", "step_done", ["old"], "R")
+        await storage.update_subscription_status("closed_scope", "step_done", "terminated")
+
+        await dispatch_signal(
+            Signal(
+                signal_id="sig_new", stream_id="closed_scope", signal_type="new", stream_run_id="R"
+            ),
+            storage,
+        )
+
+        assert seen == []
+        states = await storage.get_subscription_states("closed_scope", "R")
+        assert [s["status"] for s in states] == ["terminated"]
+
+    @pytest.mark.asyncio
+    async def test_registry_fallback_never_dispatches_to_another_runs_subscription(self, storage):
+        """(step "relay_blue", run "prod") and (step "relay", run "blue_prod")
+        produce the same subscription ID; the fallback for "blue_prod" must
+        neither touch nor dispatch to the "prod" subscription."""
+        seen = []
+
+        async def on_signal(signal, ctx):
+            seen.append((ctx.run_id, signal.stream_run_id))
+            await ctx.terminate()
+
+        @stream_step(stream="collision", signals=["second"], on_signal=on_signal)
+        async def relay():
+            pass
+
+        await storage.register_stream_subscription(
+            "collision", "stream_step_relay_blue_prod", ["first"], "prod"
+        )
+        await storage.register_stream_subscription(
+            "collision", "stream_step_existing_blue_prod", ["other"], "blue_prod"
+        )
+
+        await dispatch_signal(
+            Signal(
+                signal_id="sig_second",
+                stream_id="collision",
+                signal_type="second",
+                stream_run_id="blue_prod",
+            ),
+            storage,
+        )
+
+        [original] = await storage.get_subscription_states("collision", "prod")
+        assert (original["status"], original["stream_run_id"], seen) == ("waiting", "prod", [])
+
 
 class TestStreamRunOwnership:
     @pytest.mark.asyncio
@@ -623,6 +683,113 @@ class TestStreamRunOwnership:
         assert await storage.get_stream_parent_run_id("owned_once", "shared") == owner
         failed = [r for r in storage._runs.values() if r.status == RunStatus.FAILED]
         assert [r.run_id for r in failed] != [owner] and len(failed) == 1
+
+    @pytest.mark.asyncio
+    async def test_signal_during_startup_runs_under_the_owner(self, storage):
+        """A signal that reaches the stream run as soon as it exists (here:
+        from init, targeted explicitly like an external producer would) runs
+        under the owning workflow run."""
+        from pyworkflow.streams import terminate
+
+        received_by = []
+
+        @stream_workflow(name="startup_signal")
+        async def channel():
+            pass
+
+        @stream_step(stream="startup_signal", signals=["go"])
+        async def receiver():
+            received_by.append(get_context().run_id)
+            await terminate()
+
+        @workflow(name="startup_signal_parent")
+        async def parent():
+            async def init():
+                await emit("startup_signal", "go", {}, storage=storage, stream_run_id="R")
+
+            await run_stream_workflow(channel, stream_run_id="R", init=init, storage=storage)
+
+        configure(storage=storage, default_durable=True)
+        run_id = await start(parent, durable=True, storage=storage)
+
+        assert received_by == [run_id]
+
+    @pytest.mark.asyncio
+    async def test_only_the_creator_initializes_when_two_parents_start_together(
+        self, storage, monkeypatch
+    ):
+        import asyncio
+
+        from pyworkflow.core.exceptions import FatalError
+
+        created = asyncio.Event()
+        resume_creator = asyncio.Event()
+        real_create = storage.create_stream_run
+        initialized_by = []
+
+        async def hold_after_create(*args, **kwargs):
+            result = await real_create(*args, **kwargs)
+            if result[1] and not created.is_set():
+                created.set()
+                await resume_creator.wait()
+            return result
+
+        monkeypatch.setattr(storage, "create_stream_run", hold_after_create)
+
+        @stream_workflow(name="contended")
+        async def channel():
+            initialized_by.append(get_context().run_id)
+
+        @stream_step(stream="contended", signals=["go"])
+        async def receiver():
+            pass
+
+        @workflow(name="contended_parent")
+        async def parent(role):
+            await run_stream_workflow(channel, stream_run_id="R", storage=storage)
+
+        async def run_parent(role):
+            try:
+                return await start(parent, role, durable=True, storage=storage)
+            except FatalError:
+                return None
+
+        configure(storage=storage, default_durable=True)
+        starter = asyncio.create_task(run_parent("starter"))
+        await asyncio.wait_for(created.wait(), timeout=3)
+        contender = await run_parent("contender")
+        resume_creator.set()
+        owner_run = await starter
+
+        assert contender is None
+        assert await storage.get_stream_parent_run_id("contended", "R") == owner_run
+        assert initialized_by == [owner_run]
+
+    @pytest.mark.asyncio
+    async def test_ownership_check_fails_closed(self, storage, monkeypatch):
+        """If ownership cannot be verified, a caller gets an error, never the
+        stream run's results."""
+        from pyworkflow.context import reset_context, set_context
+        from pyworkflow.context.local import LocalContext
+
+        @stream_workflow(name="closed_on_error")
+        async def channel():
+            pass
+
+        await storage.register_stream_subscription("closed_on_error", "step_owner", ["t"], "R")
+        await storage.set_stream_parent_run_id("closed_on_error", "R", "run_owner")
+        await storage.update_subscription_status("closed_on_error", "step_owner", "terminated")
+
+        async def unavailable(*_args):
+            raise ConnectionError("owner lookup unavailable")
+
+        monkeypatch.setattr(storage, "set_stream_parent_run_id", unavailable)
+        token = set_context(LocalContext(run_id="run_other", workflow_name="p", storage=storage))
+        try:
+            with pytest.raises(ConnectionError):
+                await run_stream_workflow(channel, stream_run_id="R", storage=storage)
+        finally:
+            reset_context(token)
 
 
 class TestEmitTyping:

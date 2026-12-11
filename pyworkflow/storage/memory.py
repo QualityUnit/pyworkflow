@@ -14,7 +14,7 @@ import threading
 from datetime import UTC, datetime
 
 from pyworkflow.engine.events import Event
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import StorageBackend, scope_from_storage
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -24,6 +24,11 @@ from pyworkflow.storage.schemas import (
     StepExecution,
     WorkflowRun,
 )
+
+
+def _unscoped_as_none(signal: dict) -> dict:
+    """Copy of a stored signal with its scope in API form (``None`` = unscoped)."""
+    return {**signal, "stream_run_id": scope_from_storage(signal.get("stream_run_id"))}
 
 
 class InMemoryStorageBackend(StorageBackend):
@@ -760,7 +765,7 @@ class InMemoryStorageBackend(StorageBackend):
             signals = self._signals.get(stream_id, [])
             filtered = [s for s in signals if (s.get("sequence", 0)) >= after_sequence]
             filtered.sort(key=lambda s: s.get("sequence", 0))
-            return filtered[:limit]
+            return [_unscoped_as_none(s) for s in filtered[:limit]]
 
     async def query_stream_signals(
         self,
@@ -807,9 +812,9 @@ class InMemoryStorageBackend(StorageBackend):
         with self._lock:
             key = (stream_id, step_run_id)
             existing = self._subscriptions.get(key)
-            if existing is not None:
-                # A subscription never moves to another stream run.
-                stream_run_id = existing.get("stream_run_id")
+            if existing is not None and existing.get("stream_run_id") != stream_run_id:
+                # A subscription never moves to, or is reset by, another stream run.
+                return
             self._subscriptions[key] = {
                 "stream_id": stream_id,
                 "step_run_id": step_run_id,
@@ -941,6 +946,36 @@ class InMemoryStorageBackend(StorageBackend):
                 result.append(sub)
             return result
 
+    async def create_stream_run(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+        subscriptions: list[tuple[str, list[str]]],
+    ) -> tuple[str | None, bool]:
+        """Atomically create a stream run's subscriptions, owned by ``parent_run_id``."""
+        with self._lock:
+            if any(
+                sid == stream_id and sub.get("stream_run_id") == stream_run_id
+                for (sid, _), sub in self._subscriptions.items()
+            ):
+                return self._stream_parent_runs.get((stream_id, stream_run_id)), False
+            now = datetime.now(UTC).isoformat()
+            for step_run_id, signal_types in subscriptions:
+                self._subscriptions.setdefault(
+                    (stream_id, step_run_id),
+                    {
+                        "stream_id": stream_id,
+                        "step_run_id": step_run_id,
+                        "signal_types": signal_types,
+                        "status": "waiting",
+                        "stream_run_id": stream_run_id,
+                        "created_at": now,
+                    },
+                )
+            self._stream_parent_runs.setdefault((stream_id, stream_run_id), parent_run_id)
+            return self._stream_parent_runs[(stream_id, stream_run_id)], True
+
     async def set_stream_parent_run_id(
         self,
         stream_id: str,
@@ -997,7 +1032,7 @@ class InMemoryStorageBackend(StorageBackend):
             for sig in signals:
                 if sig["signal_type"] in sub["signal_types"]:
                     if (sig["signal_id"], step_run_id) not in self._acknowledgments:
-                        pending.append(sig)
+                        pending.append(_unscoped_as_none(sig))
             pending.sort(key=lambda s: s.get("sequence", 0))
             return pending
 

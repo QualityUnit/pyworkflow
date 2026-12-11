@@ -1,7 +1,8 @@
 """Stream-run isolation against a real PostgreSQL database.
 
 Enabled with ``TEST_POSTGRES_ENABLED=true`` (DSN from ``TEST_POSTGRES_DSN``),
-like the other PostgreSQL integration tests.
+like the other PostgreSQL integration tests. Set
+``TEST_STREAM_SCOPING_CITUS=true`` to run them through the Citus backend.
 """
 
 import os
@@ -39,7 +40,12 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 async def storage():
-    backend = PostgresStorageBackend(dsn=POSTGRES_DSN)
+    if os.environ.get("TEST_STREAM_SCOPING_CITUS", "").lower() == "true":
+        from pyworkflow.storage.citus import CitusStorageBackend
+
+        backend: PostgresStorageBackend = CitusStorageBackend(dsn=POSTGRES_DSN)
+    else:
+        backend = PostgresStorageBackend(dsn=POSTGRES_DSN)
     await backend.connect()
     try:
         yield backend
@@ -166,3 +172,60 @@ async def test_stream_run_owner_is_claimed_once(storage):
         "stream_step_one_R",
         "stream_step_two_R",
     ]
+
+
+@pytest.mark.asyncio
+async def test_late_subscription_inherits_the_owner(storage):
+    """A subscription added to an owned stream run (registry fallback for a
+    newly deployed step) belongs to the same owner, so a later claim by
+    another run cannot split ownership."""
+    stream = f"late_owner_{uuid.uuid4().hex[:8]}"
+    await storage.register_stream_subscription(stream, "step_original", ["start"], "R")
+    assert await storage.set_stream_parent_run_id(stream, "R", "run_owner") == "run_owner"
+    await storage.set_stream_parent_link(stream, "R", "run_owner", "token_owner")
+
+    await storage.register_stream_subscription(stream, "step_added_later", ["new"], "R")
+    assert await storage.set_stream_parent_run_id(stream, "R", "run_contender") == "run_owner"
+    await storage.set_stream_parent_link(stream, "R", "run_contender", "token_contender")
+
+    async with (await storage._get_pool()).acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT DISTINCT parent_run_id, parent_hook_token FROM stream_subscriptions "
+            "WHERE stream_id = $1 AND stream_run_id = 'R'",
+            stream,
+        )
+    assert {(r["parent_run_id"], r["parent_hook_token"]) for r in rows} == {
+        ("run_owner", "token_owner")
+    }
+
+
+@pytest.mark.asyncio
+async def test_concurrent_creators_create_one_owned_stream_run(storage):
+    import asyncio
+
+    stream = f"create_{uuid.uuid4().hex[:8]}"
+    subs = [("stream_step_a_R", ["t"]), ("stream_step_b_R", ["u"])]
+
+    results = await asyncio.gather(
+        *(storage.create_stream_run(stream, "R", f"run_{i}", subs) for i in range(8))
+    )
+
+    creators = [owner for owner, created in results if created]
+    assert len(creators) == 1
+    assert {owner for owner, _ in results} == set(creators)
+    states = await storage.get_subscription_states(stream, "R")
+    assert sorted(s["step_run_id"] for s in states) == ["stream_step_a_R", "stream_step_b_R"]
+    assert await storage.get_stream_parent_run_id(stream, "R") == creators[0]
+
+
+@pytest.mark.asyncio
+async def test_reregistering_never_touches_another_runs_subscription(storage):
+    stream = f"collide_{uuid.uuid4().hex[:8]}"
+    await storage.register_stream_subscription(stream, "shared_id", ["t"], "prod")
+    await storage.update_subscription_status(stream, "shared_id", "running")
+
+    await storage.register_stream_subscription(stream, "shared_id", ["x"], "blue_prod")
+
+    [row] = await storage.get_subscription_states(stream, "prod")
+    assert (row["status"], row["stream_run_id"]) == ("running", "prod")
+    assert await storage.get_subscription_states(stream, "blue_prod") == []

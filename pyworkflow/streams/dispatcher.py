@@ -151,21 +151,27 @@ async def _may_auto_register(stream_id: str, scope: str | None, storage: Any) ->
     A signal must not conjure up subscriptions (and run a step lifecycle with
     its payload) in a stream run that does not exist:
 
-    - a scoped signal only auto-registers into a stream run that already has
-      subscriptions (``run_stream_workflow`` creates them all before the body
-      runs, so this only fills in steps added to a live run);
+    - a scoped signal only auto-registers into a live stream run, one that
+      still has an unfinished subscription (``run_stream_workflow`` creates
+      them all before the body runs, so this only fills in steps added to a
+      live run). Backends that cannot list a stream run's subscriptions never
+      auto-register scoped subscriptions;
     - an unscoped signal never auto-registers on a stream that is driven by
       scoped stream runs.
     """
     try:
         states = await storage.get_subscription_states(stream_id, scope)
     except NotImplementedError:
-        return True
+        return scope is None
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[dispatch_signal] could not inspect subscriptions of {stream_id}: {e}")
         return False
     if scope is not None:
-        return any(same_scope(s.get("stream_run_id"), scope) for s in states or [])
+        return any(
+            same_scope(s.get("stream_run_id"), scope)
+            and s.get("status") not in ("terminated", "completed")
+            for s in states or []
+        )
     return not any(normalize_stream_run_id(s.get("stream_run_id")) for s in states or [])
 
 
@@ -643,11 +649,8 @@ async def _ensure_subscriptions_from_registry(
         if signal_type not in step_meta.signal_types:
             continue
 
-        # Deterministic per (stream_run_id, step_name) so replays of the
-        # same stream run reuse the same subscription row instead of
-        # piling up new ones.
         if stream_run_id:
-            step_run_id = f"stream_step_{step_meta.name}_{stream_run_id}"
+            step_run_id = stream_subscription_id(step_meta.name, stream_run_id)
         else:
             step_run_id = f"stream_step_{step_meta.name}_{uuid.uuid4().hex[:12]}"
 
@@ -678,7 +681,30 @@ async def _ensure_subscriptions_from_registry(
                 stream_id=stream_id,
             )
 
-    return created
+    if stream_run_id is None or not created:
+        return created
+    # Dispatch only to rows storage confirms belong to this stream run: a
+    # registration that collided with another stream run's subscription ID
+    # changes nothing and must not be dispatched to.
+    try:
+        states = await storage.get_subscription_states(stream_id, stream_run_id)
+    except NotImplementedError:
+        return []
+    confirmed = {
+        s["step_run_id"]
+        for s in states or []
+        if same_scope(s.get("stream_run_id"), stream_run_id) and s.get("status") == "waiting"
+    }
+    return [row for row in created if row["step_run_id"] in confirmed]
+
+
+def stream_subscription_id(step_name: str, stream_run_id: str) -> str:
+    """Subscription ID of a stream step in a stream run.
+
+    Deterministic per (step name, stream run) so replays of the same stream
+    run reuse the same subscription row instead of piling up new ones.
+    """
+    return f"stream_step_{step_name}_{stream_run_id}"
 
 
 def _find_step_metadata_for_run(step_run_id: str, stream_id: str) -> Any:

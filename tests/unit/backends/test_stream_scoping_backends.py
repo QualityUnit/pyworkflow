@@ -85,6 +85,51 @@ class TestScopePersistingBackends:
         rows = await scoped_storage.get_waiting_steps("s", "t")
         assert [r["stream_run_id"] for r in rows] == [None]
 
+    @pytest.mark.asyncio
+    async def test_reregistering_never_moves_or_resets_another_runs_subscription(
+        self, scoped_storage
+    ):
+        await scoped_storage.register_stream_subscription("s", "step", ["t"], "A")
+        await scoped_storage.update_subscription_status("s", "step", "running")
+        await scoped_storage.register_stream_subscription("s", "step", ["t"], "B")
+        assert await scoped_storage.get_waiting_steps("s", "t", "B") == []
+        assert await scoped_storage.get_waiting_steps("s", "t", "A") == []  # still running
+
+    @pytest.mark.asyncio
+    async def test_legacy_unscoped_placeholder_reads_back_as_none(self, scoped_storage):
+        await scoped_storage.register_stream_subscription("s", "global", ["t"])
+        await scoped_storage.publish_signal(
+            "legacy", "s", "t", {}, stream_run_id=UNSCOPED_STREAM_RUN_ID
+        )
+        [history] = await scoped_storage.get_signals("s")
+        [pending] = await scoped_storage.get_pending_signals("s", "global")
+        assert (history["stream_run_id"], pending["stream_run_id"]) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_file_registry_fallback_does_not_create_an_unknown_stream_run(tmp_path):
+    from pyworkflow.streams.dispatcher import dispatch_signal
+    from pyworkflow.streams.signal import Signal
+
+    backend = FileStorageBackend(base_path=str(tmp_path / "data"))
+    deliveries = []
+
+    async def on_signal(signal, ctx):
+        deliveries.append(signal.signal_id)
+
+    @stream_step(stream="file_unknown", signals=["t"], on_signal=on_signal)
+    async def receiver():
+        pass
+
+    await dispatch_signal(
+        Signal(
+            signal_id="sig_unknown", stream_id="file_unknown", signal_type="t", stream_run_id="X"
+        ),
+        backend,
+    )
+    assert deliveries == []
+    assert await backend.get_waiting_steps("file_unknown", "t", stream_run_id="X") == []
+
 
 class TestMemoryBackend:
     @pytest.mark.asyncio
@@ -330,38 +375,10 @@ class TestPostgresBackend:
         assert params == ["s", "A"]
         assert rows[0]["stream_run_id"] == "A"
 
-    @pytest.mark.asyncio
-    async def test_set_stream_parent_run_id_is_first_writer_wins(self, pg_backend):
-        backend, conn = pg_backend
-        conn.fetchrow = AsyncMock(return_value={"parent_run_id": "run_first"})
-
-        owner = await backend.set_stream_parent_run_id("s", "A", "run_parent")
-
-        sql, *params = conn.execute.call_args.args
-        assert "SET parent_run_id = $3" in sql
-        assert "stream_run_id = $2" in sql
-        assert "parent_run_id IS NULL" in sql
-        assert params == ["s", "A", "run_parent"]
-        # Returns the owner actually recorded, which may be an earlier claimer.
-        assert owner == "run_first"
-
-    @pytest.mark.asyncio
-    async def test_parent_link_never_reassigns_owner(self, pg_backend):
-        backend, conn = pg_backend
-        await backend.set_stream_parent_link("s", "A", "run_parent", "tok")
-
-        sql, *params = conn.execute.call_args.args
-        assert "parent_run_id IS NULL OR parent_run_id = $3" in sql
-        assert params == ["s", "A", "run_parent", "tok"]
-
-    @pytest.mark.asyncio
-    async def test_reregistering_keeps_subscription_scope(self, pg_backend):
-        backend, conn = pg_backend
-        await backend.register_stream_subscription("s", "sub_a", ["t"], stream_run_id="A")
-
-        sql = conn.execute.call_args.args[0]
-        update_clause = sql.split("DO UPDATE SET", 1)[1]
-        assert "stream_run_id" not in update_clause
+    # Ownership writes (claim, hook link, registration, create_stream_run)
+    # run in a transaction under a per-stream-run advisory lock; they are
+    # covered against a real database in
+    # tests/integration/test_stream_scoping_postgres.py.
 
     @pytest.mark.asyncio
     async def test_returned_signal_scope_hides_placeholder(self, pg_backend):
@@ -582,3 +599,27 @@ class TestBroadcastSupport:
             assert [sig.stream_run_id for sig in signals] == [None]
         finally:
             await storage.disconnect()
+
+
+class TestDynamoDBRegistration:
+    @pytest.mark.asyncio
+    async def test_registration_is_conditional_on_scope(self, dynamo_backend):
+        backend, client = dynamo_backend
+        await backend.register_stream_subscription("s", "sub_a", ["t"], stream_run_id="A")
+        kwargs = client.put_item.call_args.kwargs
+        assert kwargs["ConditionExpression"] == (
+            "attribute_not_exists(PK) OR stream_run_id = :scope"
+        )
+        assert kwargs["ExpressionAttributeValues"] == {":scope": {"S": "A"}}
+
+    @pytest.mark.asyncio
+    async def test_other_runs_subscription_is_left_alone(self, dynamo_backend):
+        from botocore.exceptions import ClientError
+
+        backend, client = dynamo_backend
+        client.put_item = AsyncMock(
+            side_effect=ClientError(
+                {"Error": {"Code": "ConditionalCheckFailedException", "Message": ""}}, "PutItem"
+            )
+        )
+        await backend.register_stream_subscription("s", "sub_a", ["t"], stream_run_id="B")

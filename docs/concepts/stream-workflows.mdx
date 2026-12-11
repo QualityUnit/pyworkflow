@@ -140,7 +140,9 @@ Stream steps run under the identity of the `@workflow` run that owns their strea
 
 The first `@workflow` run that calls `run_stream_workflow()` for a `stream_run_id` becomes its owner. The owner is recorded once and never changes. Any other workflow run that calls `run_stream_workflow()` with the same `stream_run_id` fails with `FatalError` instead of driving, resuming or reading that stream run. Use a `stream_run_id` that is unique to the owning run, such as one derived from your job or tenant ID.
 
-A signal emitted to a `stream_run_id` that has no subscriptions yet is stored, but it does not create a stream run or run any step. Emit to a stream run once `run_stream_workflow()` has started it, or emit from its body or `init`.
+`run_stream_workflow()` creates the stream run and records its owner in one step, so a signal can never run a step before the owner is known, and only the run that created the stream run executes `init` and the body. Replays and crash recovery keep the same `run_id`, so they pass the ownership check. `continue_as_new` starts a new run with a new `run_id`, so it cannot reuse its predecessor's stream run. Give the continuation its own `stream_run_id`, for example one derived from `get_context().run_id`.
+
+A signal emitted to a `stream_run_id` that has no live subscriptions (not started yet, or already finished) is stored, but it does not create subscriptions or run any step. Emit to a stream run once `run_stream_workflow()` has started it, or emit from its body or `init`.
 
 Scheduled signals keep the scope that was resolved when `schedule_signal()` was called. Delivering them never picks up a different stream run.
 

@@ -2084,25 +2084,112 @@ class PostgresStorageBackend(StorageBackend):
         signal_types: list[str],
         stream_run_id: str | None = None,
     ) -> None:
-        """Register a stream step's subscription to signal types."""
+        """Register a stream step's subscription to signal types.
+
+        A subscription added to an existing stream run inherits that run's
+        owner. Re-registering an existing ``(stream_id, step_run_id)`` that
+        belongs to another stream run changes nothing.
+        """
         pool = await self._get_pool()
 
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            owner: Any = None
+            if stream_run_id is not None:
+                await self._lock_stream_run(conn, stream_id, stream_run_id)
+                owner = await conn.fetchrow(
+                    """
+                    SELECT parent_run_id, parent_hook_token
+                      FROM stream_subscriptions
+                     WHERE stream_id = $1 AND stream_run_id = $2
+                       AND parent_run_id IS NOT NULL
+                     ORDER BY step_run_id
+                     LIMIT 1
+                    """,
+                    stream_id,
+                    stream_run_id,
+                )
             await conn.execute(
                 """
                 INSERT INTO stream_subscriptions
-                    (stream_id, step_run_id, signal_types, status, stream_run_id, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
+                    (stream_id, step_run_id, signal_types, status, stream_run_id,
+                     parent_run_id, parent_hook_token, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 ON CONFLICT (stream_id, step_run_id)
                 DO UPDATE SET signal_types = $3, status = $4
+                 WHERE stream_subscriptions.stream_run_id IS NOT DISTINCT FROM $5
                 """,
                 stream_id,
                 step_run_id,
                 json.dumps(signal_types),
                 "waiting",
                 stream_run_id,
+                owner["parent_run_id"] if owner else None,
+                owner["parent_hook_token"] if owner else None,
                 datetime.now(UTC),
             )
+
+    @staticmethod
+    async def _lock_stream_run(conn: Any, stream_id: str, stream_run_id: str) -> None:
+        """Serialize ownership-relevant writes of one stream run (transaction-scoped)."""
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            stream_id,
+            stream_run_id,
+        )
+
+    @staticmethod
+    async def _stream_run_owner(conn: Any, stream_id: str, stream_run_id: str) -> str | None:
+        row = await conn.fetchrow(
+            """
+            SELECT parent_run_id
+              FROM stream_subscriptions
+             WHERE stream_id = $1 AND stream_run_id = $2
+               AND parent_run_id IS NOT NULL
+             ORDER BY step_run_id
+             LIMIT 1
+            """,
+            stream_id,
+            stream_run_id,
+        )
+        return row["parent_run_id"] if row else None
+
+    async def create_stream_run(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+        subscriptions: list[tuple[str, list[str]]],
+    ) -> tuple[str | None, bool]:
+        """Atomically create a stream run's subscriptions, owned by ``parent_run_id``."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn, conn.transaction():
+            await self._lock_stream_run(conn, stream_id, stream_run_id)
+            exists = await conn.fetchval(
+                "SELECT 1 FROM stream_subscriptions WHERE stream_id = $1 AND stream_run_id = $2 "
+                "LIMIT 1",
+                stream_id,
+                stream_run_id,
+            )
+            if exists:
+                return await self._stream_run_owner(conn, stream_id, stream_run_id), False
+            now = datetime.now(UTC)
+            for step_run_id, signal_types in subscriptions:
+                await conn.execute(
+                    """
+                    INSERT INTO stream_subscriptions
+                        (stream_id, step_run_id, signal_types, status, stream_run_id,
+                         parent_run_id, created_at)
+                    VALUES ($1, $2, $3, 'waiting', $4, $5, $6)
+                    ON CONFLICT (stream_id, step_run_id) DO NOTHING
+                    """,
+                    stream_id,
+                    step_run_id,
+                    json.dumps(signal_types),
+                    stream_run_id,
+                    parent_run_id,
+                    now,
+                )
+            return parent_run_id, True
 
     async def set_subscription_result(
         self,
@@ -2133,16 +2220,24 @@ class PostgresStorageBackend(StorageBackend):
     ) -> None:
         """Record (parent_run_id, parent_hook_token) on every subscription
         for this stream run so the dispatcher can call resume_hook() when
-        the stream reaches a terminal aggregate state."""
+        the stream reaches a terminal aggregate state.
+
+        Does nothing if another run owns the stream run."""
         pool = await self._get_pool()
-        async with pool.acquire() as conn:
-            # Never re-assigns a stream run that another run already owns.
+        async with pool.acquire() as conn, conn.transaction():
+            await self._lock_stream_run(conn, stream_id, stream_run_id)
+            owner = await self._stream_run_owner(conn, stream_id, stream_run_id)
+            if owner is not None and owner != parent_run_id:
+                logger.warning(
+                    f"[set_stream_parent_link] stream run {stream_run_id!r} of {stream_id!r} "
+                    f"is owned by another run; link from {parent_run_id} ignored"
+                )
+                return
             await conn.execute(
                 """
                 UPDATE stream_subscriptions
                    SET parent_run_id = $3, parent_hook_token = $4
                  WHERE stream_id = $1 AND stream_run_id = $2
-                   AND (parent_run_id IS NULL OR parent_run_id = $3)
                 """,
                 stream_id,
                 stream_run_id,
@@ -2164,6 +2259,7 @@ class PostgresStorageBackend(StorageBackend):
                   FROM stream_subscriptions
                  WHERE stream_id = $1 AND stream_run_id = $2
                    AND parent_run_id IS NOT NULL
+                 ORDER BY step_run_id
                  LIMIT 1
                 """,
                 stream_id,
@@ -2181,13 +2277,17 @@ class PostgresStorageBackend(StorageBackend):
     ) -> str | None:
         """Claim a stream run for a @workflow run (first writer wins).
 
-        Concurrent claimers serialize on the subscription row locks; the
-        loser's ``UPDATE`` re-checks ``parent_run_id IS NULL`` and matches
-        nothing, so the owner is never overwritten.
+        Claims serialize on a per-stream-run advisory lock. An existing owner
+        is kept, and subscriptions that have none yet are given it, so the
+        stream run never has two owners.
         """
         pool = await self._get_pool()
-        async with pool.acquire() as conn:
-            await conn.execute(
+        async with pool.acquire() as conn, conn.transaction():
+            await self._lock_stream_run(conn, stream_id, stream_run_id)
+            owner = await self._stream_run_owner(conn, stream_id, stream_run_id)
+            if owner is None:
+                owner = parent_run_id
+            result = await conn.execute(
                 """
                 UPDATE stream_subscriptions
                    SET parent_run_id = $3
@@ -2196,9 +2296,12 @@ class PostgresStorageBackend(StorageBackend):
                 """,
                 stream_id,
                 stream_run_id,
-                parent_run_id,
+                owner,
             )
-        return await self.get_stream_parent_run_id(stream_id, stream_run_id)
+            if owner == parent_run_id and result == "UPDATE 0":
+                # Nothing claimed now; report the recorded owner (if any).
+                return await self._stream_run_owner(conn, stream_id, stream_run_id)
+            return owner
 
     async def get_stream_parent_run_id(
         self,
@@ -2208,18 +2311,7 @@ class PostgresStorageBackend(StorageBackend):
         """Return the @workflow run that owns a stream run, if recorded."""
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT parent_run_id
-                  FROM stream_subscriptions
-                 WHERE stream_id = $1 AND stream_run_id = $2
-                   AND parent_run_id IS NOT NULL
-                 LIMIT 1
-                """,
-                stream_id,
-                stream_run_id,
-            )
-            return row["parent_run_id"] if row else None
+            return await self._stream_run_owner(conn, stream_id, stream_run_id)
 
     async def get_subscription_states(
         self,

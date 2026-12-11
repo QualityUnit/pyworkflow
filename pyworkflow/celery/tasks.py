@@ -12,10 +12,11 @@ These tasks enable:
 import asyncio
 import hashlib
 import random
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
     from pyworkflow.context.step_context import StepContext
@@ -25,6 +26,17 @@ from celery.exceptions import MaxRetriesExceededError, Retry
 from loguru import logger
 
 from pyworkflow.celery.app import celery_app
+from pyworkflow.celery.lease import (
+    NOT_BEFORE_HEADER,
+    DeliveryGuard,
+    cap_countdown,
+    defer,
+    is_recheck,
+    lease_ttl,
+    not_before,
+    run_lease_key,
+    step_lease_key,
+)
 from pyworkflow.celery.loop import run_async
 from pyworkflow.celery.singleton import SingletonWorkflowTask
 from pyworkflow.core.exceptions import (
@@ -81,6 +93,155 @@ def _calculate_exponential_backoff(
     return delay * jitter
 
 
+_T = TypeVar("_T")
+
+#: A delivery this close to its not_before time runs instead of re-arming.
+_NOT_BEFORE_SLACK = 0.25
+
+_FINISHED_STATUSES = (
+    RunStatus.COMPLETED,
+    RunStatus.FAILED,
+    RunStatus.CANCELLED,
+    RunStatus.CONTINUED_AS_NEW,
+)
+
+
+def _execute_once(
+    task: Any,
+    *,
+    lease_key: str,
+    keep_waiting: Callable[[DeliveryGuard], bool],
+    on_busy: Callable[[DeliveryGuard], None],
+    body: Callable[[], _T],
+    **log_context: Any,
+) -> _T | None:
+    """
+    Run ``body`` for this delivery unless the broker delivered it twice (#821).
+
+    With the Redis transport, a message unacknowledged for longer than the
+    ``visibility_timeout`` (ETA countdowns, long-running acks_late tasks) is
+    delivered again while the first delivery is still alive. See
+    pyworkflow/celery/lease.py. This guard:
+
+    1. re-publishes a delivery that arrived before its ``not_before`` time
+       (a countdown split into hops shorter than the visibility timeout);
+    2. drops a copy of a message that an earlier delivery already processed;
+    3. takes the lease on the run or step, so work for it never runs in two
+       places at once. While another delivery holds the lease, it waits as long
+       as ``keep_waiting`` says the holder may be finishing or dying (at most
+       one lease TTL), then calls ``on_busy``.
+
+    The message is marked processed when ``body`` returns or raises. It is not
+    marked when the process dies or is terminated, so the broker's redelivery
+    of an interrupted task still runs (#734).
+    """
+    due = not_before(task.request)
+    if due is not None and due - time.time() > _NOT_BEFORE_SLACK:
+        defer(task, due - time.time())
+        logger.debug("Delivery is not due yet, re-armed it", not_before=due, **log_context)
+        return None
+
+    guard = DeliveryGuard(task)
+    if guard.already_done():
+        logger.info("Message was already processed by another delivery, skipping", **log_context)
+        return None
+
+    # A recheck only needs one look: it comes back if the holder is still alive.
+    lease = guard.acquire(
+        lease_key,
+        lambda: keep_waiting(guard),
+        max_wait=0 if is_recheck(task.request) else None,
+    )
+    if not lease.acquired:
+        on_busy(guard)
+        return None
+    try:
+        if guard.already_done():
+            logger.info(
+                "Message was processed by another delivery while waiting, skipping",
+                **log_context,
+            )
+            return None
+        try:
+            result = body()
+        except Exception:
+            guard.mark_done()
+            raise
+        guard.mark_done()
+        return result
+    finally:
+        lease.release()
+
+
+def _run_guard_callbacks(
+    task: Any, storage: StorageBackend, run_id: str
+) -> tuple[Callable[[DeliveryGuard], bool], Callable[[DeliveryGuard], None]]:
+    """``keep_waiting`` / ``on_busy`` for a task that executes a workflow run."""
+
+    def status() -> RunStatus | None:
+        run = run_async(_get_workflow_run_safe(storage, run_id))
+        return run.status if run is not None else None
+
+    def keep_waiting(guard: DeliveryGuard) -> bool:
+        current = status()
+        if current in _FINISHED_STATUSES:
+            return False
+        if current == RunStatus.RUNNING:
+            # Executing on another worker. Only a redelivered copy waits, to see
+            # whether that worker died (its lease then expires) or is alive.
+            return guard.redelivered
+        # Not created yet, SUSPENDED or INTERRUPTED: the holder is about to
+        # claim it or is finishing up, and releases the lease shortly.
+        return True
+
+    def on_busy(guard: DeliveryGuard) -> None:
+        current = status()
+        if (
+            current is None
+            or current in _FINISHED_STATUSES
+            or (current == RunStatus.RUNNING and not guard.redelivered)
+        ):
+            logger.info(
+                "Run is being executed by another delivery, skipping duplicate",
+                run_id=run_id,
+                status=current.value if current else None,
+            )
+            return
+        # A live worker still holds the run: check again later, and recover the
+        # run then if that worker has died in the meantime.
+        logger.info(
+            "Run is held by a live worker, re-checking later instead of recovering it",
+            run_id=run_id,
+            status=current.value,
+        )
+        defer(task, lease_ttl(), recheck=guard.redelivered)
+
+    return keep_waiting, on_busy
+
+
+async def _step_still_pending(storage: StorageBackend, run_id: str, step_id: str) -> bool:
+    """True while a dispatched step may still need to run (not completed, run not finished)."""
+    if await storage.has_event(run_id, EventType.STEP_COMPLETED.value, step_id=step_id):
+        return False
+    run = await _get_workflow_run_safe(storage, run_id)
+    return run is not None and run.status not in _FINISHED_STATUSES
+
+
+def _retry_step(task: Any, countdown: float, exc: Exception) -> Exception:
+    """
+    ``task.retry`` with the countdown split into hops the broker can hold.
+
+    A retry countdown longer than the visibility timeout would be restored and
+    delivered more than once; the retried message instead fires early and
+    re-arms itself until its ``pyworkflow_not_before`` time.
+    """
+    hop, due = cap_countdown(countdown, task.app)
+    options: dict[str, Any] = {}
+    if due is not None:
+        options["headers"] = {NOT_BEFORE_HEADER: due}
+    return task.retry(countdown=hop, exc=exc, **options)
+
+
 @celery_app.task(
     name="pyworkflow.execute_step",
     base=SingletonWorkflowTask,
@@ -133,6 +294,69 @@ def execute_step_task(
 
     _configure_worker_logging()
 
+    storage = _get_storage_backend(storage_config)
+
+    def step_may_still_run(_guard: DeliveryGuard) -> bool:
+        return run_async(_step_still_pending(storage, run_id, step_id))
+
+    def on_busy(guard: DeliveryGuard) -> None:
+        if guard.redelivered and run_async(_step_still_pending(storage, run_id, step_id)):
+            # The step is still running on a live worker. Check again later, so
+            # it is retried here if that worker dies before finishing it.
+            logger.info(
+                f"Step is running on another worker, re-checking later: {step_name}",
+                run_id=run_id,
+                step_id=step_id,
+            )
+            defer(self, lease_ttl(), recheck=True)
+            return
+        logger.info(
+            f"Step is being executed by another delivery, skipping duplicate: {step_name}",
+            run_id=run_id,
+            step_id=step_id,
+        )
+
+    return _execute_once(
+        self,
+        lease_key=step_lease_key(run_id, step_id),
+        keep_waiting=step_may_still_run,
+        on_busy=on_busy,
+        body=lambda: _execute_step(
+            self,
+            step_name=step_name,
+            args_json=args_json,
+            kwargs_json=kwargs_json,
+            run_id=run_id,
+            step_id=step_id,
+            max_retries=max_retries,
+            storage_config=storage_config,
+            context_data=context_data,
+            context_class_name=context_class_name,
+            workflow_name=workflow_name,
+            tracing=tracing,
+            is_generator=is_generator,
+        ),
+        run_id=run_id,
+        step_id=step_id,
+    )
+
+
+def _execute_step(
+    self: SingletonWorkflowTask,
+    step_name: str,
+    args_json: str,
+    kwargs_json: str,
+    run_id: str,
+    step_id: str,
+    max_retries: int,
+    storage_config: dict[str, Any] | None,
+    context_data: dict[str, Any] | None,
+    context_class_name: str | None,
+    workflow_name: str | None,
+    tracing: dict[str, Any] | None,
+    is_generator: bool,
+) -> Any:
+    """Body of execute_step_task, run while this delivery holds the step's lease."""
     from pyworkflow.core.registry import _registry
 
     logger.info(
@@ -423,9 +647,12 @@ def execute_step_task(
         # Check if we have retries left
         if self.request.retries < max_retries:
             # Use explicit retry_after if provided, otherwise use exponential backoff
+            # retry_after may be a duration string, timedelta or datetime;
+            # get_retry_delay_seconds() normalises it to seconds.
+            retry_after = e.get_retry_delay_seconds()
             countdown = (
-                e.retry_after
-                if e.retry_after
+                float(retry_after)
+                if retry_after
                 else _calculate_exponential_backoff(self.request.retries)
             )
             logger.warning(
@@ -437,7 +664,7 @@ def execute_step_task(
                 max_retries=max_retries,
             )
             # Let Celery handle the retry - don't resume workflow yet
-            raise self.retry(countdown=countdown, exc=e)
+            raise _retry_step(self, countdown, e)
         else:
             # Max retries exhausted - record failure and resume workflow
             logger.error(
@@ -476,7 +703,7 @@ def execute_step_task(
                 attempt=self.request.retries + 1,
             )
             # Treat unexpected errors as retriable with exponential backoff
-            raise self.retry(exc=e, countdown=countdown)
+            raise _retry_step(self, countdown, e)
         else:
             # Max retries exhausted
             logger.error(
@@ -958,20 +1185,30 @@ def start_workflow_task(
     # Get storage backend
     storage = _get_storage_backend(storage_config)
 
-    # Execute workflow directly on worker
-    result_run_id = run_async(
-        _start_workflow_on_worker(
-            workflow_meta=workflow_meta,
-            args=args,
-            kwargs=kwargs,
-            storage=storage,
-            storage_config=storage_config,
-            idempotency_key=idempotency_key,
-            run_id=run_id,
-            tracing=tracing,
-            workflow_run_strategy=workflow_run_strategy,
-        )
+    # Execute workflow directly on worker, at most once at a time per run (#821)
+    keep_waiting, on_busy = _run_guard_callbacks(self, storage, run_id)
+    result_run_id = _execute_once(
+        self,
+        lease_key=run_lease_key(run_id),
+        keep_waiting=keep_waiting,
+        on_busy=on_busy,
+        body=lambda: run_async(
+            _start_workflow_on_worker(
+                workflow_meta=workflow_meta,
+                args=args,
+                kwargs=kwargs,
+                storage=storage,
+                storage_config=storage_config,
+                idempotency_key=idempotency_key,
+                run_id=run_id,
+                tracing=tracing,
+                workflow_run_strategy=workflow_run_strategy,
+            )
+        ),
+        run_id=run_id,
     )
+    if result_run_id is None:
+        return run_id
 
     logger.info(f"Workflow execution initiated: {workflow_name}", run_id=result_run_id)
     return result_run_id
@@ -980,10 +1217,12 @@ def start_workflow_task(
 @celery_app.task(
     name="pyworkflow.start_child_workflow",
     base=SingletonWorkflowTask,
+    bind=True,
     queue="pyworkflow.workflows",
     unique_on=["child_run_id"],
 )
 def start_child_workflow_task(
+    self: SingletonWorkflowTask,
     workflow_name: str,
     args_json: str,
     kwargs_json: str,
@@ -1035,20 +1274,28 @@ def start_child_workflow_task(
     # Get storage backend
     storage = _get_storage_backend(storage_config)
 
-    # Execute child workflow on worker
-    run_async(
-        _execute_child_workflow_on_worker(
-            workflow_func=workflow_meta.func,
-            workflow_name=workflow_name,
-            args=args,
-            kwargs=kwargs,
-            child_run_id=child_run_id,
-            storage=storage,
-            storage_config=storage_config,
-            parent_run_id=parent_run_id,
-            child_id=child_id,
-            wait_for_completion=wait_for_completion,
-        )
+    # Execute child workflow on worker, at most once at a time per run (#821)
+    keep_waiting, on_busy = _run_guard_callbacks(self, storage, child_run_id)
+    _execute_once(
+        self,
+        lease_key=run_lease_key(child_run_id),
+        keep_waiting=keep_waiting,
+        on_busy=on_busy,
+        body=lambda: run_async(
+            _execute_child_workflow_on_worker(
+                workflow_func=workflow_meta.func,
+                workflow_name=workflow_name,
+                args=args,
+                kwargs=kwargs,
+                child_run_id=child_run_id,
+                storage=storage,
+                storage_config=storage_config,
+                parent_run_id=parent_run_id,
+                child_id=child_id,
+                wait_for_completion=wait_for_completion,
+            )
+        ),
+        run_id=child_run_id,
     )
 
     logger.info(
@@ -2278,21 +2525,31 @@ def resume_workflow_task(
     # Get storage backend
     storage = _get_storage_backend(storage_config)
 
-    # Set by the broker when an earlier delivery of this message was never
-    # acked, e.g. its worker was terminated by the SIGTERM handoff. Read it from
-    # the bound task: a worker built by create_celery_app() runs its own task
-    # instance, so the module-level resume_workflow_task.request is empty there.
-    delivery_info = self.request.delivery_info or {}
-
-    # Resume workflow directly on worker
-    result = run_async(
-        _resume_workflow_on_worker(
-            run_id,
-            storage,
-            storage_config,
-            triggered_by_hook_id=triggered_by_hook_id,
-            redelivered=bool(delivery_info.get("redelivered")),
-        )
+    # Resume workflow directly on worker, at most once at a time per run (#821).
+    # guard.redelivered is set when the broker redelivered this message (an
+    # earlier delivery was never acked, e.g. its worker was terminated by the
+    # SIGTERM handoff) or when it re-checks a run held by another worker. The
+    # guard reads it from the bound task: a worker built by create_celery_app()
+    # runs its own task instance, so the module-level request is empty there.
+    # Holding the run's lease, a RUNNING run has no live executor left, so such
+    # a delivery recovers it.
+    keep_waiting, on_busy = _run_guard_callbacks(self, storage, run_id)
+    guard_redelivered = DeliveryGuard(self).redelivered
+    result = _execute_once(
+        self,
+        lease_key=run_lease_key(run_id),
+        keep_waiting=keep_waiting,
+        on_busy=on_busy,
+        body=lambda: run_async(
+            _resume_workflow_on_worker(
+                run_id,
+                storage,
+                storage_config,
+                triggered_by_hook_id=triggered_by_hook_id,
+                redelivered=guard_redelivered,
+            )
+        ),
+        run_id=run_id,
     )
 
     if result is not None:
@@ -2578,7 +2835,9 @@ async def _resume_workflow_on_worker(
                               before resuming to prevent spurious resumes.
         redelivered: The broker redelivered this task message after an earlier
                      delivery died without acking it. A RUNNING run is then
-                     recovered instead of skipped as a duplicate.
+                     recovered instead of skipped as a duplicate. The caller
+                     must hold the run's lease (see _execute_once), which
+                     proves no live worker is still executing the run.
     """
     from pyworkflow.core.exceptions import WorkflowNotFoundError
 
@@ -2615,9 +2874,12 @@ async def _resume_workflow_on_worker(
             )
             return None
 
-        # The broker redelivered this message, so the delivery that claimed the
-        # run died mid-execution (e.g. terminated by the SIGTERM handoff) and
-        # left it RUNNING. Recover it instead of dropping it.
+        # The broker redelivered this message and this delivery holds the run's
+        # lease (resume_workflow_task), so no live worker is executing the run:
+        # the delivery that claimed it died mid-execution (e.g. terminated by
+        # the SIGTERM handoff) and left it RUNNING. Recover it instead of
+        # dropping it. A copy redelivered while the original was still alive
+        # (visibility timeout) never gets here: it cannot take the lease.
         logger.info(
             "Resume redelivered for a RUNNING workflow, recovering",
             run_id=run_id,
@@ -2969,12 +3231,23 @@ def schedule_workflow_resumption(
     # singleton lock for the whole countdown; scoping them separately keeps
     # them from swallowing immediate resumes (e.g. resume_hook wake-ups)
     # enqueued while the countdown is pending. Extra resume executions are
-    # harmless: try_claim_run drops all but the first.
+    # harmless: they wait for the run's lease, and try_claim_run drops all but
+    # the first.
     dedup_scope = "deadline" if delay_seconds > 0 else "immediate"
+    # A countdown the broker would hold past its visibility_timeout is restored
+    # and delivered again, so a long delay is split into shorter hops: the task
+    # fires early and re-arms itself until its not_before time (#821).
+    # Use the exact delay here (delay_seconds is truncated), so the resume
+    # never fires before resume_at.
+    exact_delay = max(0.0, (resume_at - now).total_seconds())
+    countdown, due = cap_countdown(exact_delay, resume_workflow_task.app)
+    options: dict[str, Any] = {"countdown": countdown}
+    if due is not None:
+        options["headers"] = {NOT_BEFORE_HEADER: due}
     resume_workflow_task.apply_async(
         args=[run_id],
         kwargs={"storage_config": storage_config, "dedup_scope": dedup_scope},
-        countdown=delay_seconds,
+        **options,
     )
 
 

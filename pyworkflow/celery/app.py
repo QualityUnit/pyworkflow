@@ -254,6 +254,40 @@ def discover_workflows(modules: list[str] | None = None) -> None:
             print(f"✗ Failed to import {module_path}: {e}")
 
 
+def _check_visibility_timeout(visibility_timeout: Any) -> None:
+    """
+    Validate the broker ``visibility_timeout`` against the execution lease (#821).
+
+    Redis redelivers a message unacknowledged for longer than the timeout. A
+    redelivered copy of a running task waits up to one lease TTL for the holder
+    before re-checking, so a timeout below a few lease TTLs makes copies of
+    every long task pile up. Countdowns are split to fit any timeout.
+    """
+    if visibility_timeout is None:
+        return
+    try:
+        vt = float(visibility_timeout)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"broker visibility_timeout must be a number of seconds, got {visibility_timeout!r}"
+        ) from None
+    if vt <= 0:
+        raise ValueError(f"broker visibility_timeout must be positive, got {vt}")
+
+    from pyworkflow.celery.lease import lease_ttl
+
+    if vt < 4 * lease_ttl():
+        from loguru import logger
+
+        logger.warning(
+            "Broker visibility_timeout is short compared to the execution lease TTL; "
+            "tasks running longer than it are redelivered repeatedly while they run. "
+            "Keep it well above the longest step (default 3600 s).",
+            visibility_timeout=vt,
+            lease_ttl=lease_ttl(),
+        )
+
+
 def create_celery_app(
     broker_url: str | None = None,
     result_backend: str | None = None,
@@ -293,6 +327,17 @@ def create_celery_app(
             them off (default 20). Must be lower than the orchestrator's grace period.
         PYWORKFLOW_CANCEL_TASKS_ON_CONNECTION_LOSS: Terminate running tasks when the broker connection is lost,
             since their messages are redelivered (default on; "0" keeps them running at the risk of duplicates).
+        PYWORKFLOW_LEASE_TTL: Seconds a run/step execution lease outlives its last heartbeat (default 30).
+            A redelivered task whose worker died takes over after at most this long. See
+            pyworkflow/celery/lease.py.
+        PYWORKFLOW_MAX_COUNTDOWN: Longest countdown handed to the broker, in seconds (default: half the
+            broker visibility_timeout; "0" disables). Longer sleeps, deadlines and retries are re-armed in
+            hops so the broker never redelivers a waiting message.
+
+    The broker ``visibility_timeout`` (``broker_transport_options``, default 3600 s) bounds how long a
+    message may stay unacknowledged before Redis delivers it again. Countdowns are kept below it
+    automatically; tasks that run longer than it are redelivered while still running, and the
+    execution leases keep those copies from running the work a second time.
 
     Examples:
         # Default configuration (uses env vars if set, otherwise localhost Redis)
@@ -361,6 +406,8 @@ def create_celery_app(
             "visibility_timeout": 3600,
             **(broker_transport_options or {}),
         }
+
+    _check_visibility_timeout(final_broker_opts.get("visibility_timeout"))
 
     # Build transport options for result backend
     if is_sentinel_backend:

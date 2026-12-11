@@ -112,10 +112,9 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+    # No checkout: from a checkout root, `python -c "import pyworkflow"` would import
+    # the source tree instead of the installed wheel this job is meant to test.
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
@@ -248,11 +247,76 @@ jobs:
           skip-existing: true
           print-hash: true
 
-      - name: Test installation from TestPyPI
+  # Post-publish smoke check of the TestPyPI upload. Only pyworkflow-engine itself
+  # comes from TestPyPI (wheel only, no deps); every dependency comes from PyPI.
+  # Never mix the two indexes in one resolve: TestPyPI names are not reserved.
+  # pip runs with --isolated and no config file, so no inherited index settings apply.
+  # Runs without id-token and is informational: publish-to-pypi does not wait on it,
+  # because the `test` job already installs and checks this exact wheel.
+  verify-testpypi:
+    name: Verify TestPyPI Upload
+    needs: [verify-version, publish-to-testpypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PIP_CONFIG_FILE: /dev/null
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Download pyworkflow-engine wheel from TestPyPI
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
-          sleep 30  # Wait for package to be available
-          pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ pyworkflow-engine==${{ needs.verify-version.outputs.version }} || true
-          echo "⚠️ TestPyPI installation test completed (may fail if dependencies unavailable on TestPyPI)"
+          # TestPyPI can take a few minutes to serve a new upload: bounded retry.
+          attempts=10
+          for attempt in $(seq 1 "${attempts}"); do
+            if pip --isolated download --no-deps --only-binary :all: --no-cache-dir \
+                --index-url https://test.pypi.org/simple/ \
+                --dest testpypi-dist "pyworkflow-engine==${VERSION}"; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${attempts}" ]; then
+              echo "Attempt ${attempt}/${attempts}: pyworkflow-engine==${VERSION} not available yet, retrying in 30s"
+              sleep 30
+            fi
+          done
+          echo "::error::pyworkflow-engine==${VERSION} was not downloadable from TestPyPI after ${attempts} attempts"
+          exit 1
+
+      - name: Check TestPyPI wheel matches the build artifact
+        run: |
+          # publish-to-testpypi uses skip-existing, so TestPyPI may hold an older
+          # build of the same version (for example after a re-tag).
+          testpypi_sha=$(sha256sum testpypi-dist/pyworkflow_engine-*.whl | cut -d' ' -f1)
+          built_sha=$(sha256sum dist/pyworkflow_engine-*.whl | cut -d' ' -f1)
+          echo "TestPyPI wheel sha256: ${testpypi_sha}"
+          echo "Built wheel sha256:    ${built_sha}"
+          if [ "${testpypi_sha}" != "${built_sha}" ]; then
+            echo "::error::The wheel on TestPyPI is not the one this run built (skip-existing kept an older upload)"
+            exit 1
+          fi
+
+      - name: Install wheel with dependencies from PyPI only
+        run: |
+          pip --isolated install --index-url https://pypi.org/simple/ testpypi-dist/pyworkflow_engine-*.whl
+
+      - name: Smoke test
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          python -c "import os, pyworkflow; assert pyworkflow.__version__ == os.environ['VERSION'], pyworkflow.__version__; print(f'PyWorkflow version: {pyworkflow.__version__}')"
+          python -c "from pyworkflow import workflow, step, start; print('✅ Core imports successful')"
+          pyworkflow --version
 
   publish-to-pypi:
     name: Publish to Production PyPI

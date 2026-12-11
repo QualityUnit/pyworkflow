@@ -384,6 +384,7 @@ def create_hook_created_event(
     name: str | None = None,
     hook_name: str | None = None,
     timeout_seconds: int | None = None,
+    token_hash: str | None = None,
 ) -> Event:
     """
     Create a hook created event.
@@ -391,12 +392,16 @@ def create_hook_created_event(
     Args:
         run_id: Workflow run ID
         hook_id: Unique hook identifier
-        token: Security token for resuming the hook
+        token: Legacy hook token. Hooks created by current releases leave this
+            empty and pass ``token_hash`` instead: the raw token is a secret and
+            must not be stored in event data.
         url: Optional webhook URL
         expires_at: Optional expiration datetime
         name: Optional hook name (alias: hook_name)
         hook_name: Alias for name (for backwards compatibility)
         timeout_seconds: Alternative to expires_at (converted internally)
+        token_hash: Digest of the hook token (see ``hash_hook_token``), used by
+            ``resume_hook()`` to verify the token
     """
     # Handle aliases
     actual_name = name or hook_name
@@ -408,16 +413,20 @@ def create_hook_created_event(
 
         actual_expires_at = datetime.now(UTC) + timedelta(seconds=timeout_seconds)
 
+    data: dict[str, Any] = {
+        "hook_id": hook_id,
+        "url": url,
+        "token": token,
+        "expires_at": actual_expires_at.isoformat() if actual_expires_at else None,
+        "name": actual_name,
+    }
+    if token_hash is not None:
+        data["token_hash"] = token_hash
+
     return Event(
         run_id=run_id,
         type=EventType.HOOK_CREATED,
-        data={
-            "hook_id": hook_id,
-            "url": url,
-            "token": token,
-            "expires_at": actual_expires_at.isoformat() if actual_expires_at else None,
-            "name": actual_name,
-        },
+        data=data,
     )
 
 

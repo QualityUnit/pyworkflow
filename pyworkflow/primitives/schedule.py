@@ -23,12 +23,14 @@ Examples:
     await resume_schedule(schedule.schedule_id)
 """
 
+import dataclasses
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
 
+from pyworkflow.core.exceptions import InvalidScheduleError
 from pyworkflow.core.registry import get_workflow
 from pyworkflow.serialization.encoder import serialize_args, serialize_kwargs
 from pyworkflow.storage.base import StorageBackend
@@ -38,7 +40,26 @@ from pyworkflow.storage.schemas import (
     ScheduleSpec,
     ScheduleStatus,
 )
-from pyworkflow.utils.schedule import calculate_next_run_time
+from pyworkflow.utils.schedule import apply_jitter_and_end_at, calculate_next_run_time
+
+
+def _first_run_time(spec: ScheduleSpec) -> datetime | None:
+    """
+    Next run time for a spec being created or updated.
+
+    A cron spec with no future run in its own timezone and after its start_at
+    (e.g. "0 0 31 2 *") is rejected. The cron occurrence is computed once, from
+    one clock reading, and end_at and jitter are applied to that result, so a
+    random R(...) field or a clock tick can't pass the check and still store a
+    schedule with no next run. A spec whose end_at has passed keeps its existing
+    behaviour (stored with no next run).
+    """
+    if not spec.cron:
+        return calculate_next_run_time(spec)
+    nominal = calculate_next_run_time(dataclasses.replace(spec, end_at=None, jitter=None))
+    if nominal is None:
+        raise InvalidScheduleError(f"Cron expression has no future run time: {spec.cron}")
+    return apply_jitter_and_end_at(spec, nominal)
 
 
 async def create_schedule(
@@ -104,21 +125,21 @@ async def create_schedule(
 
     # Validate spec
     if not spec.cron and not spec.interval and not spec.calendar:
-        raise ValueError("Schedule spec must have cron, interval, or calendar")
+        raise InvalidScheduleError("Schedule spec must have cron, interval, or calendar")
 
     # Validate cron expression if provided
     if spec.cron:
         from pyworkflow.utils.schedule import validate_cron_expression
 
         if not validate_cron_expression(spec.cron):
-            raise ValueError(f"Invalid cron expression: {spec.cron}")
+            raise InvalidScheduleError(f"Invalid cron expression: {spec.cron}")
+
+    # Calculate first run time (rejects a cron with no future run)
+    next_run_time = _first_run_time(spec)
 
     # Generate schedule_id
     if schedule_id is None:
         schedule_id = f"sched_{uuid.uuid4().hex[:12]}"
-
-    # Calculate first run time
-    next_run_time = calculate_next_run_time(spec)
 
     schedule = Schedule(
         schedule_id=schedule_id,
@@ -238,9 +259,15 @@ async def update_schedule(
         raise ValueError(f"Schedule not found: {schedule_id}")
 
     if spec is not None:
+        if spec.cron:
+            from pyworkflow.utils.schedule import validate_cron_expression
+
+            if not validate_cron_expression(spec.cron):
+                raise InvalidScheduleError(f"Invalid cron expression: {spec.cron}")
+        # Recalculate next run time (rejects a cron with no future run)
+        next_run_time = _first_run_time(spec)
         schedule.spec = spec
-        # Recalculate next run time
-        schedule.next_run_time = calculate_next_run_time(spec)
+        schedule.next_run_time = next_run_time
 
     if overlap_policy is not None:
         schedule.overlap_policy = overlap_policy

@@ -284,3 +284,25 @@ class TestIntervalParsing:
 
         # First run should be immediate (at now)
         assert next_time == now
+
+
+class TestTimezoneDataAvailability:
+    """Named schedule timezones must work without system tz files (slim/distroless images)."""
+
+    def test_named_timezone_resolves_without_system_tzdata(self):
+        import zoneinfo
+
+        original_tzpath = zoneinfo.TZPATH
+        zoneinfo.reset_tzpath(to=[])
+        zoneinfo.ZoneInfo.clear_cache()
+        try:
+            spec = ScheduleSpec(cron="0 9 * * *", timezone="Europe/Bratislava")
+            # Naive "now" is interpreted in the schedule's timezone.
+            next_run = calculate_next_run_time(spec, now=datetime(2026, 7, 1, 12, 0))
+
+            assert next_run is not None
+            # 09:00 in Bratislava (CEST, UTC+2) on the following day.
+            assert next_run.astimezone(UTC) == datetime(2026, 7, 2, 7, 0, tzinfo=UTC)
+        finally:
+            zoneinfo.reset_tzpath(to=original_tzpath)
+            zoneinfo.ZoneInfo.clear_cache()

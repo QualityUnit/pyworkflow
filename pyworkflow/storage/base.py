@@ -366,10 +366,16 @@ class StorageBackend(ABC):
     @abstractmethod
     async def get_hook_by_token(self, token: str) -> Hook | None:
         """
-        Retrieve a hook by its token.
+        Retrieve a hook by the value stored in ``Hook.token``.
+
+        Backends treat that value as an opaque, unique string. For hooks
+        created by current releases it is the token digest
+        (``hash_hook_token(token)``, ``sha256:<hex>``), never the raw token;
+        for hooks created by earlier releases it is the legacy
+        ``run_id:hook_id`` string.
 
         Args:
-            token: Hook token (composite format: run_id:hook_id)
+            token: The stored ``Hook.token`` value (token digest or legacy token)
 
         Returns:
             Hook if found, None otherwise
@@ -971,8 +977,11 @@ class StorageBackend(ABC):
         parent_hook_token: str,
     ) -> None:
         """Record (parent_run_id, parent_hook_token) for a stream run so the
-        stream-step dispatcher can resume the parent @workflow via resume_hook()
-        once the stream reaches a terminal aggregate state.
+        stream-step dispatcher can resume the parent @workflow once the stream
+        reaches a terminal aggregate state.
+
+        ``parent_hook_token`` holds the parent hook's reference
+        (``run_id:hook_id``), never a hook token with its secret.
 
         Must not change the owner of a stream run that another
         ``parent_run_id`` has already claimed (see

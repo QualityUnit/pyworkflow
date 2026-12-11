@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useLayout } from '@/context/layout-provider'
-import { ExternalLink, X } from 'lucide-react'
+import { ExternalLink, LogOut, X } from 'lucide-react'
 import {
   Sidebar,
   SidebarContent,
@@ -9,6 +9,7 @@ import {
   SidebarRail,
   useSidebar,
 } from '@/components/ui/sidebar'
+import { SignOutDialog } from '@/components/sign-out-dialog'
 import { AppTitle } from './app-title'
 import { sidebarData } from './data/sidebar-data'
 import { NavGroup } from './nav-group'
@@ -76,6 +77,7 @@ function SidebarFooterContent() {
   const { state } = useSidebar()
   const isCollapsed = state === 'collapsed'
   const [showCta, setShowCta] = useState(true)
+  const [signOutOpen, setSignOutOpen] = useState(false)
 
   useEffect(() => {
     const dismissed = getCookie(CTA_COOKIE_NAME)
@@ -155,7 +157,17 @@ function SidebarFooterContent() {
         >
           <GithubIcon className='h-5 w-5' />
         </a>
+        <button
+          type='button'
+          onClick={() => setSignOutOpen(true)}
+          className='text-muted-foreground transition-colors hover:text-foreground'
+          title='Sign out'
+          aria-label='Sign out'
+        >
+          <LogOut className='h-4 w-4' />
+        </button>
       </div>
+      <SignOutDialog open={signOutOpen} onOpenChange={setSignOutOpen} />
     </SidebarFooter>
   )
 }

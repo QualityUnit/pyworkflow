@@ -246,11 +246,20 @@ async def _maybe_resume_stream_parent(
         # callback will see the terminal aggregate and self-resume.
         return
 
-    parent_run_id, hook_token = link
+    parent_run_id, hook_ref = link
     try:
-        from pyworkflow.primitives.resume_hook import resume_hook
+        from pyworkflow.primitives.resume_hook import parse_hook_token, resume_hook_by_id
 
-        await resume_hook(hook_token, {"aggregate": aggregate}, storage=storage)
+        # The link holds the parent's hook reference ("run_id:hook_id"), written
+        # by pyworkflow itself, so resume by reference rather than by token.
+        hook_run_id, hook_id = parse_hook_token(hook_ref)
+        if hook_run_id != parent_run_id:
+            logger.warning(
+                f"[_maybe_resume_stream_parent] parent link for {stream_run_id} names run "
+                f"{hook_run_id}, expected {parent_run_id}; not resuming"
+            )
+            return
+        await resume_hook_by_id(hook_run_id, hook_id, {"aggregate": aggregate}, storage=storage)
         logger.info(
             f"[_maybe_resume_stream_parent] resumed parent {parent_run_id} "
             f"(stream_run_id={stream_run_id}, aggregate={aggregate})"

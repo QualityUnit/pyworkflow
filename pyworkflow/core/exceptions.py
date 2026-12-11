@@ -351,3 +351,12 @@ class MaxNestingDepthError(ChildWorkflowError):
         )
         self.current_depth = current_depth
         self.max_depth = self.MAX_DEPTH
+
+
+class InvalidScheduleError(ValueError):
+    """
+    Raised when a schedule spec is invalid: no cron, interval or calendar, a cron
+    expression that can't be parsed, or a cron with no future run time.
+
+    Subclasses ValueError, which these cases raised before.
+    """

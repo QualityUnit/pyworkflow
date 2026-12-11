@@ -13,7 +13,12 @@ Primitives provide building blocks for workflow orchestration:
 from pyworkflow.primitives.continue_as_new import continue_as_new
 from pyworkflow.primitives.define_hook import TypedHook, define_hook
 from pyworkflow.primitives.hooks import hook
-from pyworkflow.primitives.resume_hook import ResumeResult, resume_hook
+from pyworkflow.primitives.resume_hook import (
+    ResumeResult,
+    parse_hook_token,
+    resume_hook,
+    resume_hook_by_id,
+)
 from pyworkflow.primitives.shield import shield
 from pyworkflow.primitives.sleep import sleep
 
@@ -25,6 +30,8 @@ __all__ = [
     "define_hook",
     "TypedHook",
     "resume_hook",
+    "resume_hook_by_id",
+    "parse_hook_token",
     "ResumeResult",
     # Cancellation
     "shield",

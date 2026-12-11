@@ -30,6 +30,7 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { CodeEditor } from '@/components/ui/code-editor'
+import { ApiError } from '@/api/client'
 import { startRun } from '@/api/runs'
 import type { Workflow, WorkflowParameter } from '@/api/types'
 
@@ -170,6 +171,11 @@ export function NewRunModal({ workflow, open, onOpenChange }: NewRunModalProps) 
         // Navigate to the run detail page
         navigate({ to: '/runs/$runId', params: { runId: result.run_id } })
       } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          // The API client already sends the user to sign in.
+          onOpenChange(false)
+          return
+        }
         toast.error(error instanceof Error ? error.message : 'Failed to start workflow run')
       } finally {
         setIsSubmitting(false)

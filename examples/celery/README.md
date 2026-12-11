@@ -32,7 +32,7 @@ pip install pyworkflow celery[redis] redis
 ### 1. Start Redis
 
 ```bash
-docker run -d --name redis -p 6379:6379 redis:7-alpine
+docker run -d --name redis -p 127.0.0.1:6379:6379 redis:7-alpine
 ```
 
 ### 2. Verify Environment

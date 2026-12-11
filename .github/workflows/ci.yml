@@ -10,6 +10,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: every job gets a read-only token unless it asks for more.
+permissions:
+  contents: read
+
+env:
+  # Dependencies are installed from poetry.lock (hash-verified), never resolved fresh.
+  POETRY_VERSION: "2.1.2"
+
 jobs:
   lint:
     name: Lint
@@ -17,22 +25,27 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Poetry
+        run: pipx install "poetry==${POETRY_VERSION}"
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install locked dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install ruff
+          poetry env use python
+          poetry sync --extras dev --no-interaction
 
       - name: Run Ruff linter
-        run: ruff check .
+        run: poetry run ruff check .
 
       - name: Run Ruff formatter check
-        run: ruff format --check .
+        run: poetry run ruff format --check .
 
   type-check:
     name: Type Check
@@ -40,19 +53,24 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Poetry
+        run: pipx install "poetry==${POETRY_VERSION}"
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install locked dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          poetry env use python
+          poetry sync --extras dev --no-interaction
 
       - name: Run mypy
-        run: mypy pyworkflow --ignore-missing-imports
+        run: poetry run mypy pyworkflow --ignore-missing-imports
 
   test:
     name: Test (Python ${{ matrix.python-version }})
@@ -65,44 +83,69 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Poetry
+        run: pipx install "poetry==${POETRY_VERSION}"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Cache pip dependencies
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-${{ matrix.python-version }}-
-            ${{ runner.os }}-pip-
-
-      - name: Install dependencies
+      - name: Install locked dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          poetry env use python
+          poetry sync --extras dev --no-interaction
 
       - name: Run unit tests
         run: |
-          pytest tests/unit/ -v --tb=short --cov=pyworkflow --cov-report=xml --cov-report=term-missing
+          poetry run pytest tests/unit/ -v --tb=short --cov=pyworkflow --cov-report=xml --cov-report=term-missing
 
       - name: Run integration tests
         run: |
-          pytest tests/integration/ -v --tb=short --cov=pyworkflow --cov-append --cov-report=xml --cov-report=term-missing
+          poetry run pytest tests/integration/ -v --tb=short --cov=pyworkflow --cov-append --cov-report=xml --cov-report=term-missing
+
+      - name: Store coverage report
+        if: matrix.python-version == '3.11'
+        # Coverage reporting must never fail the required test check.
+        continue-on-error: true
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: coverage-report
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  # Kept apart from the test job so the OIDC token is never available to
+  # project or third-party test code.
+  coverage:
+    name: Upload Coverage
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Codecov OIDC upload; no long-lived token needed
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download coverage report
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage-report
 
       - name: Upload coverage reports to Codecov
-        if: matrix.python-version == '3.11'
         uses: codecov/codecov-action@v7
         with:
           files: ./coverage.xml
           flags: unittests
           name: codecov-pyworkflow
+          use_oidc: true
           fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   dashboard:
     name: Dashboard Startup
@@ -110,24 +153,44 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Poetry
+        run: pipx install "poetry==${POETRY_VERSION}"
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
-      - name: Install dashboard and test dependencies
-        run: pip install -e . pytest pytest-asyncio fastapi==0.109.0 pydantic-settings==2.0.0
+      - name: Install locked dependencies
+        run: |
+          poetry env use python
+          poetry sync --extras dev --no-interaction
+
+      # Same exact pins as dashboard/backend/Dockerfile, so this job tests what the image ships.
+      - name: Install dashboard dependencies
+        run: poetry run pip install fastapi==0.109.0 pydantic-settings==2.0.0
 
       - name: Test default dashboard startup and configured storage
         env:
           PYTHONPATH: dashboard/backend
-        run: pytest dashboard/backend/tests/ -v --tb=short
+        run: poetry run pytest dashboard/backend/tests/ -v --tb=short
 
+  # Required status check for main. It must always run and fail explicitly: a job skipped
+  # because a dependency failed reports "skipped", which GitHub treats as passing.
   test-all:
     name: All Tests Passed
+    if: always()
     needs: [lint, type-check, test, dashboard]
     runs-on: ubuntu-latest
     steps:
+      - name: Fail unless every required job succeeded
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: |
+          echo "::error::Required jobs did not all succeed: ${{ join(needs.*.result, ', ') }}"
+          exit 1
+
       - name: All tests passed
         run: echo "All CI checks passed successfully!"

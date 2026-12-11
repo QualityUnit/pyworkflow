@@ -15,13 +15,14 @@ Data is stored in a directory structure:
         steps/
             {step_id}.json
         hooks/
-            {hook_id}.json
+            {run_id}__{hook_id}.json  ({run_id}__sha256-{digest}.json if too long)
         schedules/
             {schedule_id}.json
         _token_index.json  (token -> hook_id mapping)
 """
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -514,6 +515,45 @@ class FileStorageBackend(StorageBackend):
 
     # Hook Operations
 
+    # Longest file name most filesystems accept (bytes).
+    _MAX_FILENAME_BYTES = 255
+
+    @classmethod
+    def _fit_filename(cls, readable: str, hashed_from: str, prefix: str, suffix: str) -> str:
+        """Return ``readable`` if it fits in a file name, else a fixed-length
+        name derived from a digest of ``hashed_from``."""
+        if len(readable.encode()) <= cls._MAX_FILENAME_BYTES:
+            return readable
+        digest = hashlib.sha256(hashed_from.encode()).hexdigest()
+        return f"{prefix}sha256-{digest}{suffix}"
+
+    def _hook_file(self, run_id: str, hook_id: str) -> Path:
+        """Path of a hook record; long hook ids get a digest-based name."""
+        return self.hooks_dir / self._fit_filename(
+            f"{run_id}__{hook_id}.json", hook_id, f"{run_id}__", ".json"
+        )
+
+    def _find_hook_file(self, hook_id: str, run_id: str | None) -> Path | None:
+        """Locate an existing hook record, with or without its run_id."""
+        candidates: list[Path] = []
+        if run_id:
+            candidates.append(self._hook_file(run_id, hook_id))
+        else:
+            # Old format (backwards compat), then any run's readable or
+            # digest-based name for this hook_id.
+            candidates.append(self.hooks_dir / f"{hook_id}.json")
+            digest_name = f"sha256-{hashlib.sha256(hook_id.encode()).hexdigest()}.json"
+            for pattern in (f"*__{hook_id}.json", f"*__{digest_name}"):
+                candidates.extend(self.hooks_dir.glob(pattern))
+        for candidate in candidates:
+            try:
+                if candidate.exists():
+                    return candidate
+            except OSError:
+                # e.g. a name longer than the filesystem allows: cannot exist
+                continue
+        return None
+
     def _load_token_index(self) -> dict:
         """Load the token -> hook_id index."""
         if self._token_index_file.exists():
@@ -527,7 +567,7 @@ class FileStorageBackend(StorageBackend):
     async def create_hook(self, hook: Hook) -> None:
         """Create a hook record."""
         # Use composite filename: run_id__hook_id.json (double underscore separator)
-        hook_file = self.hooks_dir / f"{hook.run_id}__{hook.hook_id}.json"
+        hook_file = self._hook_file(hook.run_id, hook.hook_id)
         lock_file = self.locks_dir / "token_index.lock"
         lock = FileLock(str(lock_file))
 
@@ -545,18 +585,8 @@ class FileStorageBackend(StorageBackend):
 
     async def get_hook(self, hook_id: str, run_id: str | None = None) -> Hook | None:
         """Retrieve a hook by ID (requires run_id for composite filename)."""
-        if run_id:
-            hook_file = self.hooks_dir / f"{run_id}__{hook_id}.json"
-        else:
-            # Fallback: try old format for backwards compat
-            hook_file = self.hooks_dir / f"{hook_id}.json"
-            if not hook_file.exists():
-                # Search for any file with this hook_id
-                for f in self.hooks_dir.glob(f"*__{hook_id}.json"):
-                    hook_file = f
-                    break
-
-        if not hook_file.exists():
+        hook_file = self._find_hook_file(hook_id, run_id)
+        if hook_file is None:
             return None
 
         def _read() -> dict:
@@ -590,22 +620,14 @@ class FileStorageBackend(StorageBackend):
         run_id: str | None = None,
     ) -> None:
         """Update hook status and optionally payload."""
-        if run_id:
-            hook_file = self.hooks_dir / f"{run_id}__{hook_id}.json"
-        else:
-            # Fallback: try old format
-            hook_file = self.hooks_dir / f"{hook_id}.json"
-            if not hook_file.exists():
-                # Search for any file with this hook_id
-                for f in self.hooks_dir.glob(f"*__{hook_id}.json"):
-                    hook_file = f
-                    break
-
-        if not hook_file.exists():
+        hook_file = self._find_hook_file(hook_id, run_id)
+        if hook_file is None:
             raise ValueError(f"Hook {hook_id} not found")
 
         safe_hook_id = hook_id.replace("/", "_").replace(":", "_")
-        lock_file = self.locks_dir / f"hook_{safe_hook_id}.lock"
+        lock_file = self.locks_dir / self._fit_filename(
+            f"hook_{safe_hook_id}.lock", hook_id, "hook_", ".lock"
+        )
         lock = FileLock(str(lock_file))
 
         def _update() -> None:

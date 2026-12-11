@@ -315,7 +315,7 @@ Error: Connection refused (redis://localhost:6379/0)
 redis-cli ping
 
 # Start Redis (if using Docker)
-docker run -d -p 6379:6379 redis:7-alpine
+docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 ```
 
 ### Sentinel Master Not Found

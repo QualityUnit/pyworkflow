@@ -381,10 +381,15 @@ class TestOneThreadEventPersistence:
             runs.append("ran")
             return "value"
 
+        tokens: list[str] = []
+
+        async def capture(token: str) -> None:
+            tokens.append(token)
+
         @workflow(name="ees_hook_wf", workflow_run_strategy=WorkflowRunStrategy.ONE_THREAD)
         async def hook_wf():
             value = await pre_hook_step()
-            await hook("ees_ask", timeout="1h")
+            await hook("ees_ask", timeout="1h", on_created=capture)
             return value
 
         storage = FileStorageBackend(base_path=str(tmp_path))
@@ -403,9 +408,8 @@ class TestOneThreadEventPersistence:
             )
         assert runs == ["ran"]
 
-        events = await storage.get_events("run_hook_once")
-        hook_id = next(e.data["hook_id"] for e in events if e.type == EventType.HOOK_CREATED)
-        await resume_hook(f"run_hook_once:{hook_id}", {"answer": 1}, storage=storage)
+        assert len(tokens) == 1
+        await resume_hook(tokens[0], {"answer": 1}, storage=storage)
 
         result = await execute_workflow_with_context(
             workflow_func=hook_wf,

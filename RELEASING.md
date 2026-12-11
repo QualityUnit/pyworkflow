@@ -29,7 +29,7 @@ mypy pyworkflow
 
 ### 2. Update Version
 
-Update version in THREE places (must match):
+Update the version in these places (they must match):
 
 1. **pyproject.toml** (line 7):
    ```toml
@@ -41,9 +41,13 @@ Update version in THREE places (must match):
    __version__ = "0.2.0"
    ```
 
-3. Commit version bump:
+3. **Dashboard image tags** in `docker-compose.yaml` and
+   `examples/celery/durable/docker-compose.yml` (`yashabro/pyworkflow-dashboard-*:<version>`).
+   `tests/unit/test_cli_compose_security.py` fails until they match.
+
+4. Commit version bump:
    ```bash
-   git add pyproject.toml pyworkflow/__init__.py
+   git add pyproject.toml pyworkflow/__init__.py docker-compose.yaml examples/celery/durable/docker-compose.yml
    git commit -m "chore: bump version to 0.2.0"
    git push origin main
    ```
@@ -66,7 +70,7 @@ The GitHub Actions workflow will automatically:
 2. ✅ Build wheel and sdist
 3. ✅ Test installation on Python 3.11, 3.12, 3.13
 4. ✅ Run full test suite
-5. ✅ Publish to TestPyPI
+5. ✅ Publish to TestPyPI (then a non-blocking smoke install of the TestPyPI wheel)
 6. ⏸️ Wait for approval (pypi environment)
 7. ✅ Publish to production PyPI
 8. ✅ Create GitHub release with artifacts
@@ -77,11 +81,17 @@ The GitHub Actions workflow will automatically:
 
 1. Go to the workflow run
 2. Review TestPyPI publication
-3. Test installation from TestPyPI:
+3. Test installation from TestPyPI (in a fresh virtualenv). Take only
+   `pyworkflow-engine` from TestPyPI and every dependency from PyPI; never combine
+   the two indexes with `--extra-index-url`, because TestPyPI does not reserve
+   package names:
    ```bash
-   pip install --index-url https://test.pypi.org/simple/ \
-               --extra-index-url https://pypi.org/simple/ \
-               pyworkflow-engine==0.2.0
+   export PIP_CONFIG_FILE=/dev/null  # ignore any pip.conf that adds extra indexes
+   pip --isolated download --no-deps --only-binary :all: --dest testpypi-dist \
+                           --index-url https://test.pypi.org/simple/ \
+                           pyworkflow-engine==0.2.0
+   pip --isolated install --index-url https://pypi.org/simple/ \
+                          testpypi-dist/pyworkflow_engine-0.2.0-*.whl
    ```
 4. Click "Review deployments" → Approve `pypi` environment
 
@@ -168,10 +178,13 @@ twine check dist/*
 # Upload to TestPyPI
 twine upload --repository testpypi dist/*
 
-# Test from TestPyPI
-pip install --index-url https://test.pypi.org/simple/ \
-            --extra-index-url https://pypi.org/simple/ \
-            pyworkflow-engine==0.2.0
+# Test from TestPyPI (package from TestPyPI, dependencies from PyPI only)
+export PIP_CONFIG_FILE=/dev/null  # ignore any pip.conf that adds extra indexes
+pip --isolated download --no-deps --only-binary :all: --dest testpypi-dist \
+                        --index-url https://test.pypi.org/simple/ \
+                        pyworkflow-engine==0.2.0
+pip --isolated install --index-url https://pypi.org/simple/ \
+                       testpypi-dist/pyworkflow_engine-0.2.0-*.whl
 
 # Upload to PyPI (CAREFUL!)
 twine upload dist/*

@@ -5,7 +5,7 @@ This example demonstrates the hooks feature for waiting on external events:
 - Using hook() to suspend workflow and wait for external input
 - Using define_hook() for typed hooks with Pydantic validation
 - Using resume_hook() to deliver payloads from external systems
-- Composite tokens (run_id:hook_id) for self-describing tokens
+- Hook tokens (run_id:hook_id:<secret>), handed to on_created once
 - on_created callback for receiving the generated token
 
 Run: python examples/local/durable/07_hooks.py 2>/dev/null
@@ -28,6 +28,7 @@ from pyworkflow import (
     step,
     workflow,
 )
+from pyworkflow.primitives.resume_hook import parse_hook_token
 from pyworkflow.storage import InMemoryStorageBackend
 
 # Global storage reference for resumption
@@ -78,18 +79,18 @@ async def simple_hook_workflow(order_id: str) -> dict:
     """
     Workflow using simple hook() with untyped payload.
 
-    Demonstrates basic hook usage with auto-generated composite token.
-    Token format: run_id:hook_id (e.g., "run_abc123:hook_simple_approval_1")
+    Demonstrates basic hook usage with an auto-generated token.
+    Token format: run_id:hook_id:<secret>. Only on_created ever sees the token.
     """
     order = await prepare_order(order_id)
 
     async def capture_token(token: str):
         """Capture the generated token for later use."""
         _captured_tokens[order_id] = token
-        print(f"  Hook created with token: {token}")
+        print(f"  Hook created: {parse_hook_token(token)[1]} (token handed to the approver)")
 
     # Wait for external approval using simple hook
-    # Token is auto-generated in composite format: run_id:hook_id
+    # The token is generated with a random secret and passed to on_created
     approval = await hook(
         "simple_approval",
         timeout="24h",  # Expire after 24 hours
@@ -115,7 +116,7 @@ async def typed_hook_workflow(order_id: str) -> dict:
     async def capture_typed_token(token: str):
         """Capture the generated token for later use."""
         _captured_tokens[f"typed:{order_id}"] = token
-        print(f"  Typed hook created with token: {token}")
+        print(f"  Typed hook created: {parse_hook_token(token)[1]} (token handed to the approver)")
 
     # Wait for typed approval - payload is validated against ApprovalPayload
     approval: ApprovalPayload = await approval_hook(
@@ -138,7 +139,7 @@ async def callback_hook_workflow(order_id: str) -> dict:
 
     The callback is invoked when the hook is created,
     allowing you to notify external systems with the token.
-    Token format is composite: run_id:hook_id
+    Token format: run_id:hook_id:<secret>
     """
     order = await prepare_order(order_id)
 
@@ -146,8 +147,8 @@ async def callback_hook_workflow(order_id: str) -> dict:
         # In real scenarios, you would notify external systems here
         # e.g., send email, update database, register webhook URL
         _captured_tokens[f"callback:{order_id}"] = token
-        print(f"  Hook created! Token: {token}")
-        print(f"  External system can POST to: /webhook/{token}")
+        print(f"  Hook created: {parse_hook_token(token)[1]}")
+        print("  The external system receives /webhook/<token> (treat it like a password)")
 
     # Wait for approval with on_created callback
     approval = await hook(
@@ -164,7 +165,7 @@ async def callback_hook_workflow(order_id: str) -> dict:
 async def demo_simple_hook():
     """Demo simple hook workflow."""
     print("\n" + "=" * 50)
-    print("Demo 1: Simple Hook with Composite Token")
+    print("Demo 1: Simple Hook with a Generated Token")
     print("=" * 50)
 
     run_id = await start(simple_hook_workflow, "ORDER-001")
@@ -176,9 +177,9 @@ async def demo_simple_hook():
 
     # Get the token that was captured via on_created callback
     token = _captured_tokens.get("ORDER-001")
-    print(f"\nCaptured token: {token}")
+    print(f"\nCaptured token for hook: {parse_hook_token(token)[1]}")
 
-    # Simulate external system calling resume_hook with the composite token
+    # Simulate external system calling resume_hook with the token
     print("\n[External System] Sending approval...")
     result = await resume_hook(
         token=token,
@@ -211,7 +212,7 @@ async def demo_typed_hook():
 
     # Get the token that was captured via on_created callback
     token = _captured_tokens.get("typed:ORDER-002")
-    print(f"\nCaptured token: {token}")
+    print(f"\nCaptured token for hook: {parse_hook_token(token)[1]}")
 
     # Simulate external system calling resume_hook with typed payload
     print("\n[External System] Sending typed approval...")
@@ -294,8 +295,10 @@ async def demo_event_log():
         if "hook" in event.type.value:
             if "hook_id" in event.data:
                 print(f"     hook_id: {event.data.get('hook_id', 'N/A')}")
-            if "token" in event.data:
-                print(f"     token: {event.data.get('token', 'N/A')[:40]}...")
+            if event.data.get("token_hash"):
+                print(
+                    f"     token_hash: {event.data['token_hash'][:23]}... (only the digest is stored)"
+                )
 
 
 async def main():
@@ -323,10 +326,10 @@ This example demonstrates hooks for external event integration:
     print("Key Takeaways")
     print("=" * 50)
     print("- hook() suspends workflow until resume_hook() is called")
-    print("- Tokens are auto-generated in composite format: run_id:hook_id")
+    print("- Tokens are generated with a random secret: run_id:hook_id:<secret>")
     print("- Use on_created callback to capture the token for external systems")
     print("- define_hook() provides type-safe payloads with Pydantic")
-    print("- Composite tokens are self-describing (contain run_id)")
+    print("- Tokens carry a random secret; only their digest is stored")
     print("- Events record hook creation and reception")
 
 

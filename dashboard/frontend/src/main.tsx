@@ -8,7 +8,7 @@ import {
 } from '@tanstack/react-query'
 import { RouterProvider, createRouter } from '@tanstack/react-router'
 import { toast } from 'sonner'
-import { useAuthStore } from '@/stores/auth-store'
+import { ApiError, setUnauthorizedHandler } from '@/api/client'
 import { handleServerError } from '@/lib/handle-server-error'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
@@ -29,8 +29,9 @@ const queryClient = new QueryClient({
         if (failureCount > 3 && import.meta.env.PROD) return false
 
         return !(
-          error instanceof AxiosError &&
-          [401, 403].includes(error.response?.status ?? 0)
+          (error instanceof AxiosError &&
+            [401, 403].includes(error.response?.status ?? 0)) ||
+          (error instanceof ApiError && [401, 403].includes(error.status))
         )
       },
       refetchOnWindowFocus: import.meta.env.PROD,
@@ -38,6 +39,8 @@ const queryClient = new QueryClient({
     },
     mutations: {
       onError: (error) => {
+        // A rejected token is handled once, by the unauthorized handler below.
+        if (error instanceof ApiError && error.status === 401) return
         handleServerError(error)
 
         if (error instanceof AxiosError) {
@@ -51,12 +54,6 @@ const queryClient = new QueryClient({
   queryCache: new QueryCache({
     onError: (error) => {
       if (error instanceof AxiosError) {
-        if (error.response?.status === 401) {
-          toast.error('Session expired!')
-          useAuthStore.getState().auth.reset()
-          const redirect = `${router.history.location.href}`
-          router.navigate({ to: '/sign-in', search: { redirect } })
-        }
         if (error.response?.status === 500) {
           toast.error('Internal Server Error!')
           // Only navigate to error page in production to avoid disrupting HMR in development
@@ -78,6 +75,22 @@ const router = createRouter({
   context: { queryClient },
   defaultPreload: 'intent',
   defaultPreloadStaleTime: 0,
+})
+
+// When the API rejects the stored token (the client has already cleared it), send the
+// user to sign in once, however many requests failed, and drop cached API data.
+setUnauthorizedHandler(() => {
+  queryClient.cancelQueries()
+  queryClient.clear()
+  if (router.state.location.pathname === '/sign-in') return
+  toast.error('The API token was rejected. Please sign in again.', {
+    id: 'api-token-rejected',
+  })
+  router.navigate({
+    to: '/sign-in',
+    search: { redirect: router.history.location.href },
+    replace: true,
+  })
 })
 
 // Register the router instance for type safety

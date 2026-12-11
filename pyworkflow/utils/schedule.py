@@ -9,7 +9,8 @@ import random
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from croniter import croniter
+from croniter import CroniterBadDateError, CroniterError, croniter
+from loguru import logger
 
 from pyworkflow.storage.schemas import CalendarSpec, ScheduleSpec
 from pyworkflow.utils.duration import parse_duration
@@ -74,28 +75,51 @@ def calculate_next_run_time(
     if next_time is None:
         return None
 
-    # Apply jitter if specified
-    if spec.jitter:
-        jitter_seconds = parse_duration(spec.jitter)
-        jitter = random.randint(0, jitter_seconds)
-        next_time = next_time + timedelta(seconds=jitter)
+    return apply_jitter_and_end_at(spec, next_time)
 
-    # Check if next_time is after end_at
+
+def apply_jitter_and_end_at(spec: ScheduleSpec, next_time: datetime) -> datetime | None:
+    """
+    Turn a nominal run time into the stored one: drop it if it falls on or
+    after the spec's end_at, otherwise add the spec's jitter (and drop it if
+    the jitter pushes it past end_at).
+
+    Returns:
+        The run time, or None if the schedule has ended by then.
+    """
+    end_at: datetime | None = None
     if spec.end_at:
         end_at = spec.end_at
         if end_at.tzinfo is None:
-            end_at = end_at.replace(tzinfo=tz)
+            end_at = end_at.replace(tzinfo=ZoneInfo(spec.timezone))
         if next_time >= end_at:
             return None
 
+    if spec.jitter:
+        jitter_seconds = parse_duration(spec.jitter)
+        next_time = next_time + timedelta(seconds=random.randint(0, jitter_seconds))
+        if end_at is not None and next_time >= end_at:
+            return None
+
     return next_time
+
+
+def normalize_cron_expression(cron_expr: str) -> str:
+    """
+    Collapse any run of whitespace (including non-ASCII whitespace such as a
+    no-break space) between cron fields into a single ASCII space.
+
+    croniter 7 rejects non-ASCII whitespace that croniter 6 accepted, so
+    expressions stored before the upgrade keep their meaning.
+    """
+    return " ".join(cron_expr.split())
 
 
 def _next_cron_time(
     cron_expr: str,
     base_time: datetime,
     tz: ZoneInfo,
-) -> datetime:
+) -> datetime | None:
     """
     Calculate next cron execution time.
 
@@ -105,13 +129,29 @@ def _next_cron_time(
         tz: Timezone
 
     Returns:
-        Next cron execution time
+        Next cron execution time, or None if the expression has no further
+        match (e.g. "0 0 31 2 *", or a year field in the past) or can no
+        longer be parsed. Returning None ends the schedule instead of letting
+        a stored schedule fail, and re-fire, on every scheduler tick.
     """
     if base_time.tzinfo is None:
         base_time = base_time.replace(tzinfo=tz)
 
-    cron = croniter(cron_expr, base_time)
-    return cron.get_next(datetime)
+    try:
+        cron = croniter(normalize_cron_expression(cron_expr), base_time)
+        return cron.get_next(datetime)
+    except CroniterBadDateError:
+        # No future match. croniter >= 7 raises here for expressions that
+        # croniter 6 mis-expanded (e.g. "31/5" in the day field).
+        return None
+    except (CroniterError, ValueError, KeyError) as e:
+        # Stored before a croniter upgrade made it invalid.
+        logger.warning(
+            "Cron expression can no longer be parsed; schedule has no next run",
+            cron=cron_expr,
+            error=str(e),
+        )
+        return None
 
 
 def _next_interval_time(
@@ -335,6 +375,10 @@ def validate_cron_expression(cron_expr: str) -> bool:
     Args:
         cron_expr: Cron expression to validate
 
+    This checks syntax only. Whether the expression still has a future run
+    depends on the schedule's timezone and start time; create_schedule() and
+    update_schedule() check that with the full spec.
+
     Returns:
         True if valid, False otherwise
 
@@ -345,9 +389,9 @@ def validate_cron_expression(cron_expr: str) -> bool:
         False
     """
     try:
-        croniter(cron_expr)
+        croniter(normalize_cron_expression(cron_expr))
         return True
-    except (ValueError, KeyError):
+    except (CroniterError, ValueError, KeyError):
         return False
 
 

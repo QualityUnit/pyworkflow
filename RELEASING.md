@@ -82,10 +82,12 @@ The GitHub Actions workflow will automatically:
    the two indexes with `--extra-index-url`, because TestPyPI does not reserve
    package names:
    ```bash
-   pip download --no-deps --only-binary :all: --dest testpypi-dist \
-                --index-url https://test.pypi.org/simple/ \
-                pyworkflow-engine==0.2.0
-   pip install --index-url https://pypi.org/simple/ testpypi-dist/pyworkflow_engine-0.2.0-*.whl
+   export PIP_CONFIG_FILE=/dev/null  # ignore any pip.conf that adds extra indexes
+   pip --isolated download --no-deps --only-binary :all: --dest testpypi-dist \
+                           --index-url https://test.pypi.org/simple/ \
+                           pyworkflow-engine==0.2.0
+   pip --isolated install --index-url https://pypi.org/simple/ \
+                          testpypi-dist/pyworkflow_engine-0.2.0-*.whl
    ```
 4. Click "Review deployments" → Approve `pypi` environment
 
@@ -173,10 +175,12 @@ twine check dist/*
 twine upload --repository testpypi dist/*
 
 # Test from TestPyPI (package from TestPyPI, dependencies from PyPI only)
-pip download --no-deps --only-binary :all: --dest testpypi-dist \
-             --index-url https://test.pypi.org/simple/ \
-             pyworkflow-engine==0.2.0
-pip install --index-url https://pypi.org/simple/ testpypi-dist/pyworkflow_engine-0.2.0-*.whl
+export PIP_CONFIG_FILE=/dev/null  # ignore any pip.conf that adds extra indexes
+pip --isolated download --no-deps --only-binary :all: --dest testpypi-dist \
+                        --index-url https://test.pypi.org/simple/ \
+                        pyworkflow-engine==0.2.0
+pip --isolated install --index-url https://pypi.org/simple/ \
+                       testpypi-dist/pyworkflow_engine-0.2.0-*.whl
 
 # Upload to PyPI (CAREFUL!)
 twine upload dist/*

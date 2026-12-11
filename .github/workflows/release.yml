@@ -251,6 +251,7 @@ jobs:
   # Post-publish smoke check of the TestPyPI upload. Only pyworkflow-engine itself
   # comes from TestPyPI (wheel only, no deps); every dependency comes from PyPI.
   # Never mix the two indexes in one resolve: TestPyPI names are not reserved.
+  # pip runs with --isolated and no config file, so no inherited index settings apply.
   # Runs without id-token and is informational: publish-to-pypi does not wait on it,
   # because the `test` job already installs and checks this exact wheel.
   verify-testpypi:
@@ -259,32 +260,56 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      PIP_CONFIG_FILE: /dev/null
     steps:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: python-package-distributions
+          path: dist/
+
       - name: Download pyworkflow-engine wheel from TestPyPI
         env:
           VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
           # TestPyPI can take a few minutes to serve a new upload: bounded retry.
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if pip download --no-deps --only-binary :all: --no-cache-dir \
+          attempts=10
+          for attempt in $(seq 1 "${attempts}"); do
+            if pip --isolated download --no-deps --only-binary :all: --no-cache-dir \
                 --index-url https://test.pypi.org/simple/ \
                 --dest testpypi-dist "pyworkflow-engine==${VERSION}"; then
               exit 0
             fi
-            echo "Attempt ${attempt}/10: pyworkflow-engine==${VERSION} not available yet, retrying in 30s"
-            sleep 30
+            if [ "${attempt}" -lt "${attempts}" ]; then
+              echo "Attempt ${attempt}/${attempts}: pyworkflow-engine==${VERSION} not available yet, retrying in 30s"
+              sleep 30
+            fi
           done
-          echo "::error::pyworkflow-engine==${VERSION} was not downloadable from TestPyPI"
+          echo "::error::pyworkflow-engine==${VERSION} was not downloadable from TestPyPI after ${attempts} attempts"
           exit 1
+
+      - name: Check TestPyPI wheel matches the build artifact
+        run: |
+          # publish-to-testpypi uses skip-existing, so TestPyPI may hold an older
+          # build of the same version (for example after a re-tag).
+          testpypi_sha=$(sha256sum testpypi-dist/pyworkflow_engine-*.whl | cut -d' ' -f1)
+          built_sha=$(sha256sum dist/pyworkflow_engine-*.whl | cut -d' ' -f1)
+          echo "TestPyPI wheel sha256: ${testpypi_sha}"
+          echo "Built wheel sha256:    ${built_sha}"
+          if [ "${testpypi_sha}" != "${built_sha}" ]; then
+            echo "::error::The wheel on TestPyPI is not the one this run built (skip-existing kept an older upload)"
+            exit 1
+          fi
 
       - name: Install wheel with dependencies from PyPI only
         run: |
-          pip install --index-url https://pypi.org/simple/ testpypi-dist/pyworkflow_engine-*.whl
+          pip --isolated install --index-url https://pypi.org/simple/ testpypi-dist/pyworkflow_engine-*.whl
 
       - name: Smoke test
         env:

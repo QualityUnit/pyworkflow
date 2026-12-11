@@ -39,19 +39,26 @@ from pyworkflow.storage.schemas import (
     ScheduleSpec,
     ScheduleStatus,
 )
-from pyworkflow.utils.schedule import calculate_next_run_time
+from pyworkflow.utils.schedule import apply_jitter_and_end_at, calculate_next_run_time
 
 
-def _require_future_cron_run(spec: ScheduleSpec) -> None:
+def _first_run_time(spec: ScheduleSpec) -> datetime | None:
     """
-    Reject a cron spec that has no future run in its own timezone and after its
-    start_at, e.g. "0 0 31 2 *". end_at is ignored here: a schedule whose end
-    has passed keeps its existing behaviour (stored with no next run).
+    Next run time for a spec being created or updated.
+
+    A cron spec with no future run in its own timezone and after its start_at
+    (e.g. "0 0 31 2 *") is rejected. The cron occurrence is computed once, from
+    one clock reading, and end_at and jitter are applied to that result, so a
+    random R(...) field or a clock tick can't pass the check and still store a
+    schedule with no next run. A spec whose end_at has passed keeps its existing
+    behaviour (stored with no next run).
     """
     if not spec.cron:
-        return
-    if calculate_next_run_time(dataclasses.replace(spec, end_at=None, jitter=None)) is None:
+        return calculate_next_run_time(spec)
+    nominal = calculate_next_run_time(dataclasses.replace(spec, end_at=None, jitter=None))
+    if nominal is None:
         raise ValueError(f"Cron expression has no future run time: {spec.cron}")
+    return apply_jitter_and_end_at(spec, nominal)
 
 
 async def create_schedule(
@@ -125,14 +132,13 @@ async def create_schedule(
 
         if not validate_cron_expression(spec.cron):
             raise ValueError(f"Invalid cron expression: {spec.cron}")
-        _require_future_cron_run(spec)
+
+    # Calculate first run time (rejects a cron with no future run)
+    next_run_time = _first_run_time(spec)
 
     # Generate schedule_id
     if schedule_id is None:
         schedule_id = f"sched_{uuid.uuid4().hex[:12]}"
-
-    # Calculate first run time
-    next_run_time = calculate_next_run_time(spec)
 
     schedule = Schedule(
         schedule_id=schedule_id,
@@ -257,10 +263,10 @@ async def update_schedule(
 
             if not validate_cron_expression(spec.cron):
                 raise ValueError(f"Invalid cron expression: {spec.cron}")
-            _require_future_cron_run(spec)
+        # Recalculate next run time (rejects a cron with no future run)
+        next_run_time = _first_run_time(spec)
         schedule.spec = spec
-        # Recalculate next run time
-        schedule.next_run_time = calculate_next_run_time(spec)
+        schedule.next_run_time = next_run_time
 
     if overlap_policy is not None:
         schedule.overlap_policy = overlap_policy

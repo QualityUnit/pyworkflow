@@ -14,11 +14,13 @@ import pytest
 from celery import Celery
 
 import pyworkflow
+from pyworkflow import config as pyworkflow_config
 from pyworkflow import workflow
 from pyworkflow.celery import scheduler as beat_scheduler
 from pyworkflow.celery.tasks import execute_scheduled_workflow_task
 from pyworkflow.primitives.schedule import create_schedule, update_schedule
 from pyworkflow.scheduler import LocalScheduler
+from pyworkflow.scheduler import local as local_scheduler
 from pyworkflow.storage.memory import InMemoryStorageBackend
 from pyworkflow.storage.schemas import Schedule, ScheduleSpec
 from pyworkflow.utils import schedule as schedule_utils
@@ -74,43 +76,57 @@ async def test_create_schedule_rejects_cron_that_never_matches() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stored_unmatchable_schedule_stops_and_does_not_block_others() -> None:
+async def test_stored_unmatchable_schedule_stops_and_does_not_block_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     counts = {"stale": 0, "valid": 0}
 
     @workflow(name="cron_no_future_match_counter")
     async def counter(tag: str) -> None:
         counts[tag] += 1
 
+    # Freeze the clock so both ticks fall in the same minute.
+    now = datetime(2026, 12, 11, 9, 0, 30, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(local_scheduler, "datetime", Clock)
+    monkeypatch.setattr(schedule_utils, "datetime", Clock)
+    # Restore whatever config was active before, rather than resetting it.
+    monkeypatch.setattr(pyworkflow_config, "_config", pyworkflow_config._config)
+    monkeypatch.setattr(
+        pyworkflow_config, "_config_loaded_from_yaml", pyworkflow_config._config_loaded_from_yaml
+    )
+
     storage = InMemoryStorageBackend()
     pyworkflow.configure(storage=storage, default_runtime="local")
-    try:
-        now = datetime.now(UTC)
-        # A schedule stored before the upgrade, whose expression no longer has a
-        # next match, is due first; a valid schedule is due right behind it.
-        for schedule_id, expression, age in [
-            ("stale", "0 0 31/5 2 *", 120),
-            ("valid", "* * * * *", 60),
-        ]:
-            await storage.create_schedule(
-                Schedule(
-                    schedule_id=schedule_id,
-                    workflow_name="cron_no_future_match_counter",
-                    spec=ScheduleSpec(cron=expression),
-                    kwargs=f'{{"tag": "{schedule_id}"}}',
-                    next_run_time=now - timedelta(seconds=age),
-                )
+    # A schedule stored before the upgrade, whose expression no longer has a
+    # next match, is due first; a valid schedule is due right behind it.
+    for schedule_id, expression, age in [
+        ("stale", "0 0 31/5 2 *", 120),
+        ("valid", "* * * * *", 60),
+    ]:
+        await storage.create_schedule(
+            Schedule(
+                schedule_id=schedule_id,
+                workflow_name="cron_no_future_match_counter",
+                spec=ScheduleSpec(cron=expression),
+                kwargs=f'{{"tag": "{schedule_id}"}}',
+                next_run_time=now - timedelta(seconds=age),
             )
+        )
 
-        scheduler = LocalScheduler(storage=storage)
-        await scheduler._tick()
-        await scheduler._tick()
+    scheduler = LocalScheduler(storage=storage)
+    await scheduler._tick()
+    await scheduler._tick()
 
-        assert counts == {"stale": 1, "valid": 1}
-        stale = await storage.get_schedule("stale")
-        assert stale is not None
-        assert stale.next_run_time is None
-    finally:
-        pyworkflow.reset_config()
+    assert counts == {"stale": 1, "valid": 1}
+    stale = await storage.get_schedule("stale")
+    assert stale is not None
+    assert stale.next_run_time is None
 
 
 @pytest.mark.asyncio

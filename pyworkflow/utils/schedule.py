@@ -6,7 +6,7 @@ Uses croniter for cron expression parsing.
 """
 
 import random
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from croniter import CroniterBadDateError, CroniterError, croniter
@@ -75,17 +75,30 @@ def calculate_next_run_time(
     if next_time is None:
         return None
 
-    # Apply jitter if specified
+    return apply_jitter_and_end_at(spec, next_time)
+
+
+def apply_jitter_and_end_at(spec: ScheduleSpec, next_time: datetime) -> datetime | None:
+    """
+    Add the spec's jitter to a nominal run time, then drop it if it falls on or
+    after the spec's end_at.
+
+    Returns:
+        The run time, or None if the schedule has ended by then.
+    """
     if spec.jitter:
         jitter_seconds = parse_duration(spec.jitter)
         jitter = random.randint(0, jitter_seconds)
-        next_time = next_time + timedelta(seconds=jitter)
+        # Add in UTC: aware arithmetic in a DST zone is wall-clock arithmetic,
+        # which would move a fall-back occurrence an hour back.
+        next_time = (next_time.astimezone(UTC) + timedelta(seconds=jitter)).astimezone(
+            next_time.tzinfo
+        )
 
-    # Check if next_time is after end_at
     if spec.end_at:
         end_at = spec.end_at
         if end_at.tzinfo is None:
-            end_at = end_at.replace(tzinfo=tz)
+            end_at = end_at.replace(tzinfo=ZoneInfo(spec.timezone))
         if next_time >= end_at:
             return None
 
@@ -122,8 +135,12 @@ def _next_cron_time(
         longer be parsed. Returning None ends the schedule instead of letting
         a stored schedule fail, and re-fire, on every scheduler tick.
     """
+    # Evaluate the fields in the schedule's timezone, whatever zone the base
+    # time arrives in (schedulers pass an aware UTC "now").
     if base_time.tzinfo is None:
         base_time = base_time.replace(tzinfo=tz)
+    else:
+        base_time = base_time.astimezone(tz)
 
     try:
         cron = croniter(normalize_cron_expression(cron_expr), base_time)

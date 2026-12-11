@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from loguru import logger
+
 from pyworkflow.core.registry import register_workflow
 from pyworkflow.storage.schemas import CalendarSpec, OverlapPolicy, ScheduleSpec
 
@@ -316,13 +318,23 @@ async def activate_scheduled_workflows(
             # Skip if already exists
             continue
 
-        schedule = await create_schedule(
-            workflow_name=workflow_name,
-            spec=meta.spec,
-            overlap_policy=meta.overlap_policy,
-            schedule_id=schedule_id,
-            storage=storage,
-        )
+        try:
+            schedule = await create_schedule(
+                workflow_name=workflow_name,
+                spec=meta.spec,
+                overlap_policy=meta.overlap_policy,
+                schedule_id=schedule_id,
+                storage=storage,
+            )
+        except ValueError as e:
+            # One invalid decorator (e.g. a cron with no future run) must not
+            # stop the remaining scheduled workflows from activating.
+            logger.error(
+                "Scheduled workflow not activated: invalid schedule",
+                workflow_name=workflow_name,
+                error=str(e),
+            )
+            continue
         created_ids.append(schedule.schedule_id)
 
     return created_ids

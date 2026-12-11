@@ -545,7 +545,7 @@ if __name__ == "__main__":
 python myapp/main.py
 
 # Terminal 2: Start Redis (required for Celery)
-docker run -d -p 6379:6379 redis:7-alpine
+docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 
 # Terminal 3: Start Celery worker for workflow execution
 pyworkflow --module myapp.workflows worker run

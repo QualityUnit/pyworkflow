@@ -747,7 +747,8 @@ myproject/
 │   ├── orders.py            # process_order workflow
 │   └── notifications.py     # send_notification workflow
 ├── pyworkflow.config.yaml   # Configuration
-└── docker-compose.yml       # Docker services (if enabled)
+├── docker-compose.yml       # Docker services (if enabled)
+└── .env                     # Generated service passwords, mode 0600 (if Docker is enabled)
 ```
 
 <Tip>
@@ -793,6 +794,21 @@ pyworkflow setup --skip-docker
 # Specify options directly
 pyworkflow setup --module myapp.workflows --storage sqlite
 ```
+
+<Note>
+  The generated Docker stack is for local development and is secure by default:
+
+  - Every published port (Redis, databases, dashboard) binds to `127.0.0.1`.
+    Docker's iptables rules bypass host firewalls such as `ufw`, so do not change
+    them to `0.0.0.0`.
+  - Redis requires a password, and the PostgreSQL/MySQL passwords are random
+    (MySQL root gets its own). They are stored in `.env` with mode 0600, which
+    `docker-compose.yml` references as `${VAR}`. If `.env` already exists, setup
+    keeps its entries, reuses existing values and asks before adding to it.
+  - `pyworkflow.config.yaml` receives the same credentials, so host-run workers
+    and the CLI authenticate. Keep both files out of version control.
+  - Dashboard images are pinned to the installed pyworkflow version.
+</Note>
 
 ## Output Formats
 
@@ -919,7 +935,7 @@ Complete example of running workflows on Celery workers:
 pyworkflow setup --check
 
 # 2. Start Redis (if not running)
-docker run -d -p 6379:6379 redis:7-alpine
+docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 
 # 3. Start workers (in separate terminals)
 pyworkflow worker run --workflow      # Workflow orchestration

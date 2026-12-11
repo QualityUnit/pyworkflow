@@ -56,7 +56,7 @@ pip install pyworkflow[redis]
 
 ```bash
 # Using Docker
-docker run -d -p 6379:6379 redis:7-alpine
+docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 
 # Or install locally
 # Mac: brew install redis && redis-server

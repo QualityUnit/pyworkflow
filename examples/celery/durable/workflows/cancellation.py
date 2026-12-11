@@ -11,7 +11,7 @@ PREREQUISITES
 ================================================================================
 
 1. Start Redis:
-   docker run -d -p 6379:6379 redis:7-alpine
+   docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 
 2. Start the Celery worker (in a separate terminal):
    pyworkflow --module examples.celery.durable.08_cancellation worker run

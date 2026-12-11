@@ -16,7 +16,7 @@ Real-world use case:
     child workflow to handle sub-tasks, then returns the handle for tracking.
 
 Prerequisites:
-    1. Start Redis: docker run -d -p 6379:6379 redis:7-alpine
+    1. Start Redis: docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
     2. Start worker: pyworkflow --module examples.celery.durable.workflows.child_workflow_from_step worker run
 
 Run with CLI:

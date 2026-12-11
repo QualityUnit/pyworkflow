@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class RunResponse(BaseModel):
@@ -44,7 +44,13 @@ class StartRunRequest(BaseModel):
     """Request model for starting a new workflow run."""
 
     workflow_name: str
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Keyword arguments for the workflow function. They are checked against "
+            "the workflow's signature; names reserved by the engine are rejected."
+        ),
+    )
 
 
 class StartRunResponse(BaseModel):

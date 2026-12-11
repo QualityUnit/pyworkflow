@@ -8,6 +8,7 @@ configuration files.
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
@@ -260,6 +261,19 @@ def find_yaml_config(start_path: Path | None = None) -> Path | None:
     return None
 
 
+def mask_url_password(url: str) -> str:
+    """Replace the password in a URL with ``***`` for display."""
+    try:
+        parts = urlsplit(url)
+        if parts.password is None:
+            return url
+        netloc = parts.netloc.rsplit("@", 1)[1]
+        userinfo = f"{parts.username or ''}:***"
+        return urlunsplit(parts._replace(netloc=f"{userinfo}@{netloc}"))
+    except ValueError:
+        return url
+
+
 def display_config_summary(config: dict[str, Any]) -> list[str]:
     """
     Generate a human-readable summary of configuration.
@@ -333,8 +347,10 @@ def display_config_summary(config: dict[str, Any]) -> list[str]:
     # Celery (if applicable)
     if runtime == "celery" and "celery" in config:
         celery = config["celery"]
-        lines.append(f"  Broker: {celery.get('broker', 'N/A')}")
-        lines.append(f"  Result Backend: {celery.get('result_backend', 'N/A')}")
+        lines.append(f"  Broker: {mask_url_password(str(celery.get('broker', 'N/A')))}")
+        lines.append(
+            f"  Result Backend: {mask_url_password(str(celery.get('result_backend', 'N/A')))}"
+        )
 
     lines.append("=" * 50)
 

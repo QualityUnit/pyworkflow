@@ -24,6 +24,7 @@ from pyworkflow.cli import main
 from pyworkflow.cli.commands import quickstart as quickstart_cmd
 from pyworkflow.cli.commands import setup as setup_cmd
 from pyworkflow.cli.utils import docker_manager
+from pyworkflow.cli.utils.config_generator import mask_url_password
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -440,11 +441,8 @@ def test_interactive_db_password_prompt_is_masked_without_default(storage, monke
 
 
 def test_mask_url_password():
-    assert (
-        setup_cmd.mask_url_password("redis://:abc@localhost:6379/0")
-        == "redis://:***@localhost:6379/0"
-    )
-    assert setup_cmd.mask_url_password("redis://localhost:6379/0") == "redis://localhost:6379/0"
+    assert mask_url_password("redis://:abc@localhost:6379/0") == "redis://:***@localhost:6379/0"
+    assert mask_url_password("redis://localhost:6379/0") == "redis://localhost:6379/0"
 
 
 # ---------------------------------------------------------------------------
@@ -514,3 +512,65 @@ def test_repo_compose_refuses_empty_env_example(tmp_path):
     shutil.copy(REPO_ROOT / ".env.example", tmp_path / ".env")
     result = _compose_config(tmp_path, "docker-compose.yaml")
     assert result.returncode != 0
+
+
+# ---------------------------------------------------------------------------
+# credentials in CLI output and shell overrides
+# ---------------------------------------------------------------------------
+
+
+def test_worker_run_banner_masks_broker_password(isolated_env):
+    from unittest.mock import MagicMock, patch
+
+    from pyworkflow.cli.commands.worker import worker
+
+    config = {"celery": {"broker": "redis://:topsecret@localhost:6379/0"}}
+    with (
+        patch("pyworkflow.celery.app.create_celery_app", return_value=MagicMock()),
+        patch("pyworkflow.cli.utils.discovery.discover_workflows"),
+        patch("pyworkflow.list_workflows", return_value={}),
+        patch("pyworkflow.list_steps", return_value={}),
+    ):
+        result = CliRunner().invoke(worker, ["run"], obj={"config": config, "module": None})
+
+    assert "topsecret" not in result.output
+    assert "redis://:***@localhost:6379/0" in result.output
+
+
+def test_config_summary_masks_broker_password():
+    from pyworkflow.cli.utils.config_generator import display_config_summary
+
+    lines = display_config_summary(
+        {
+            "runtime": "celery",
+            "storage": {"type": "sqlite"},
+            "celery": {
+                "broker": "redis://:topsecret@localhost:6379/0",
+                "result_backend": "redis://:topsecret@localhost:6379/1",
+            },
+        }
+    )
+    assert not [line for line in lines if "topsecret" in line]
+
+
+def test_setup_uses_shell_exported_password_like_compose(fake_docker, isolated_env, monkeypatch):
+    """docker compose prefers shell variables over .env; the config must match."""
+    monkeypatch.setenv("PYWORKFLOW_REDIS_PASSWORD", "fromshell")
+
+    result = _run_cli(["setup", "--non-interactive", "--storage", "sqlite"])
+
+    config = yaml.safe_load((isolated_env / "pyworkflow.config.yaml").read_text())
+    assert config["celery"]["broker"] == "redis://:fromshell@localhost:6379/0"
+    assert "PYWORKFLOW_REDIS_PASSWORD" in result.output
+    assert "fromshell" not in result.output
+
+
+def test_quickstart_uses_shell_exported_password_like_compose(
+    fake_docker, isolated_env, monkeypatch
+):
+    monkeypatch.setenv("PYWORKFLOW_REDIS_PASSWORD", "fromshell")
+
+    _run_cli(["quickstart", "--non-interactive"])
+
+    config = yaml.safe_load((isolated_env / "pyworkflow.config.yaml").read_text())
+    assert config["celery"]["broker"] == "redis://:fromshell@localhost:6379/0"

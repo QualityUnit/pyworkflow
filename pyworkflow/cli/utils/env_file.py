@@ -107,6 +107,16 @@ def is_private(path: Path) -> bool:
     return not mode & (stat.S_IRWXG | stat.S_IRWXO)
 
 
+def shell_overrides(keys: Iterable[str]) -> dict[str, str]:
+    """
+    Return the keys that are set (non-empty) in the process environment.
+
+    Docker Compose gives shell variables precedence over ``.env`` during
+    interpolation, so these are the values the containers will actually use.
+    """
+    return {key: os.environ[key] for key in keys if os.environ.get(key)}
+
+
 def ensure_env_secrets(
     path: Path,
     keys: Iterable[str],

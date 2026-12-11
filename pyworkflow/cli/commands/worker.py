@@ -12,6 +12,7 @@ from pyworkflow.cli.output.formatters import (
     print_success,
     print_warning,
 )
+from pyworkflow.cli.utils.config_generator import mask_url_password
 
 
 @click.group(name="worker")
@@ -214,7 +215,7 @@ def run_worker(
     )
 
     print_info("Starting Celery worker...")
-    print_info(f"Broker: {broker_url}")
+    print_info(f"Broker: {mask_url_password(broker_url)}")
     if broker_url.startswith("sentinel://") or broker_url.startswith("sentinel+ssl://"):
         print_info(f"Sentinel master: {sentinel_master_name or 'mymaster'}")
     print_info(f"Queues: {', '.join(queues)}")

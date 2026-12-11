@@ -2,7 +2,7 @@
 
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import click
 
@@ -17,6 +17,7 @@ from pyworkflow.cli.utils.config_generator import (
     find_yaml_config,
     generate_yaml_config,
     load_yaml_config,
+    mask_url_password,
     write_yaml_config,
 )
 from pyworkflow.cli.utils.docker_manager import (
@@ -36,7 +37,12 @@ from pyworkflow.cli.utils.docker_manager import (
     stack_secret_vars,
     write_docker_compose,
 )
-from pyworkflow.cli.utils.env_file import ENV_FILE_NAME, ensure_env_secrets, is_private
+from pyworkflow.cli.utils.env_file import (
+    ENV_FILE_NAME,
+    ensure_env_secrets,
+    is_private,
+    shell_overrides,
+)
 from pyworkflow.cli.utils.interactive import (
     confirm,
     filepath,
@@ -913,19 +919,6 @@ def _show_next_steps(
     print_info("")
 
 
-def mask_url_password(url: str) -> str:
-    """Replace the password in a URL with ``***`` for display."""
-    try:
-        parts = urlsplit(url)
-        if parts.password is None:
-            return url
-        netloc = parts.netloc.rsplit("@", 1)[1]
-        userinfo = f"{parts.username or ''}:***"
-        return urlunsplit(parts._replace(netloc=f"{userinfo}@{netloc}"))
-    except ValueError:
-        return url
-
-
 def _with_local_redis_password(url: str, redis_password: str, default_db: int) -> str:
     """
     Add the generated password to a URL that points at the Docker Redis.
@@ -970,6 +963,7 @@ def _prepare_stack_secrets(config_data: dict[str, str], non_interactive: bool) -
         confirm=None if non_interactive else (lambda question: confirm(question, default=True)),
     )
     print_success(f"Credentials saved: {env_path} (mode 0600)")
+    _apply_shell_overrides(values)
 
     redis_password = values[REDIS_PASSWORD_VAR]
     config_data["broker_url"] = _with_local_redis_password(
@@ -985,6 +979,17 @@ def _prepare_stack_secrets(config_data: dict[str, str], non_interactive: bool) -
         config_data["mysql_password"] = values[MYSQL_PASSWORD_VAR]
     elif storage_type == "cassandra" and CASSANDRA_PASSWORD_VAR in values:
         config_data["cassandra_password"] = values[CASSANDRA_PASSWORD_VAR]
+
+
+def _apply_shell_overrides(values: dict[str, str]) -> None:
+    """Use shell-exported credentials, as docker compose will, and say so."""
+    overrides = shell_overrides(values)
+    if overrides:
+        values.update(overrides)
+        print_warning(
+            f"  {', '.join(overrides)} set in your shell take precedence over "
+            f"{ENV_FILE_NAME} for docker compose; using the shell values."
+        )
 
 
 def _warn_missing_db_password(config_data: dict[str, str]) -> None:

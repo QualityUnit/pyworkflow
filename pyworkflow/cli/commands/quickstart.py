@@ -25,7 +25,7 @@ from pyworkflow.cli.utils.docker_manager import (
     stack_secret_vars,
     write_docker_compose,
 )
-from pyworkflow.cli.utils.env_file import ENV_FILE_NAME, ensure_env_secrets
+from pyworkflow.cli.utils.env_file import ENV_FILE_NAME, ensure_env_secrets, shell_overrides
 from pyworkflow.cli.utils.interactive import (
     confirm,
     select,
@@ -337,6 +337,13 @@ def _run_quickstart(
             stack_secret_vars(storage_type),
             confirm=None if non_interactive else (lambda q: confirm(q, default=True)),
         )
+        overrides = shell_overrides(secrets)
+        if overrides:
+            secrets.update(overrides)
+            print_warning(
+                f"  {', '.join(overrides)} set in your shell take precedence over "
+                f"{ENV_FILE_NAME} for docker compose; using the shell values."
+            )
         redis_password = secrets[REDIS_PASSWORD_VAR]
         broker_url = local_redis_url(redis_password, 0)
         result_backend = local_redis_url(redis_password, 1)

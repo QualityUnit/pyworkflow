@@ -3257,13 +3257,13 @@ def schedule_workflow_resumption(
     # is running (e.g. two sleeps in a row). Scheduling the same deadline twice
     # still dedups. Extra resume executions are harmless: they wait for the
     # run's lease, and try_claim_run drops all but the first.
-    dedup_scope = f"deadline:{resume_at.timestamp():.3f}" if delay_seconds > 0 else "immediate"
+    # Use the exact delay (delay_seconds is truncated), so a deadline less than
+    # a second away keeps its deadline scope and the resume never fires early.
+    exact_delay = max(0.0, (resume_at - now).total_seconds())
+    dedup_scope = f"deadline:{resume_at.timestamp():.3f}" if exact_delay > 0 else "immediate"
     # A countdown the broker would hold past its visibility_timeout is restored
     # and delivered again, so a long delay is split into shorter hops: the task
     # fires early and re-arms itself until its not_before time (#821).
-    # Use the exact delay here (delay_seconds is truncated), so the resume
-    # never fires before resume_at.
-    exact_delay = max(0.0, (resume_at - now).total_seconds())
     countdown, due = cap_countdown(exact_delay, resume_workflow_task.app)
     options: dict[str, Any] = {"countdown": countdown}
     if due is not None:

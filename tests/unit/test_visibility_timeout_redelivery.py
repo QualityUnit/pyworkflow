@@ -589,16 +589,21 @@ def test_each_deadline_resume_gets_its_own_singleton_scope(env):
     celery_tasks.schedule_workflow_resumption("run_s", first)
     celery_tasks.schedule_workflow_resumption("run_s", first)
     celery_tasks.schedule_workflow_resumption("run_s", second)
-    celery_tasks.schedule_workflow_resumption("run_s", datetime.now(UTC))
+    celery_tasks.schedule_workflow_resumption("run_s", datetime.now(UTC) - timedelta(seconds=1))
+    # Less than a second away is still that deadline, not an immediate resume.
+    near = datetime.now(UTC) + timedelta(milliseconds=700)
+    celery_tasks.schedule_workflow_resumption("run_s", near)
 
     scopes = [call["kwargs"]["dedup_scope"] for call in env.scheduled]
     assert scopes[0] == scopes[1]
     assert scopes[0].startswith("deadline:") and scopes[2].startswith("deadline:")
     assert scopes[0] != scopes[2]
     assert scopes[3] == "immediate"
+    assert scopes[4] == f"deadline:{near.timestamp():.3f}"
+    assert env.scheduled[4]["countdown"] > 0
 
     task = celery_tasks.resume_workflow_task
-    keys = {task.generate_lock(task.name, ["run_s"], call["kwargs"]) for call in env.scheduled}
+    keys = {task.generate_lock(task.name, ["run_s"], call["kwargs"]) for call in env.scheduled[:4]}
     assert len(keys) == 3
 
 

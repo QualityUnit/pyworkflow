@@ -153,12 +153,12 @@ async def _maybe_resume_stream_parent(
 
     parent_run_id, hook_ref = link
     try:
-        from pyworkflow.primitives.resume_hook import _resume_hook_trusted, parse_hook_token
+        from pyworkflow.primitives.resume_hook import parse_hook_token, resume_hook_by_id
 
         # The link holds the parent's hook reference ("run_id:hook_id"), written
         # by pyworkflow itself, so resume by reference rather than by token.
         hook_run_id, hook_id = parse_hook_token(hook_ref)
-        await _resume_hook_trusted(hook_run_id, hook_id, {"aggregate": aggregate}, storage=storage)
+        await resume_hook_by_id(hook_run_id, hook_id, {"aggregate": aggregate}, storage=storage)
         logger.info(
             f"[_maybe_resume_stream_parent] resumed parent {parent_run_id} "
             f"(stream_run_id={stream_run_id}, aggregate={aggregate})"

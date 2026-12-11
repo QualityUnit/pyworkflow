@@ -634,11 +634,9 @@ async def resume_hook_cmd(
             print()  # Add spacing after prompts
 
         # Resume the hook (operator path: by reference, no token needed)
-        from pyworkflow.primitives.resume_hook import _resume_hook_trusted
+        from pyworkflow.primitives.resume_hook import resume_hook_by_id
 
-        result = await _resume_hook_trusted(
-            hook.run_id, hook.hook_id, payload_data, storage=storage
-        )
+        result = await resume_hook_by_id(hook.run_id, hook.hook_id, payload_data, storage=storage)
 
         # Output result
         if output == "json":

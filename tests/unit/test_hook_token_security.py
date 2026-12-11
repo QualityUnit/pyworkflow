@@ -527,3 +527,42 @@ class TestCli:
         assert [e.data["hook_id"] for e in events if e.type == EventType.HOOK_RECEIVED] == [
             rows[0]["hook_id"]
         ]
+
+
+class TestResumeHookById:
+    """Server-side callers that authorize the request themselves resume by id."""
+
+    async def test_resumes_hardened_hook_without_token(self, wfs):
+        from pyworkflow import resume_hook_by_id
+
+        storage = InMemoryStorageBackend()
+        configure(storage=storage, default_runtime="local", default_durable=True)
+        run_id = await start(wfs.purchase_order)
+        hook_id = _hook_ids(await storage.get_events(run_id))[0]
+
+        result = await resume_hook_by_id(run_id, hook_id, {"amount": 3}, storage=storage)
+        assert (result.run_id, result.hook_id, result.status) == (run_id, hook_id, "resumed")
+        # The workflow moved on to the next hook.
+        assert len(SENT["manager"]) == 1
+
+    async def test_works_for_legacy_hooks_without_the_flag(self):
+        from pyworkflow import resume_hook_by_id
+
+        storage = InMemoryStorageBackend()
+        configure(storage=storage)  # allow_legacy_hook_tokens off
+        await _legacy_hook(storage)
+        result = await resume_hook_by_id("run_legacy", "hook_approval_1", {}, storage=storage)
+        assert result.status == "resumed"
+
+    async def test_unknown_hook_and_double_resume(self, wfs):
+        from pyworkflow import HookAlreadyReceivedError, resume_hook_by_id
+
+        storage = InMemoryStorageBackend()
+        configure(storage=storage, default_runtime="local", default_durable=True)
+        run_id = await start(wfs.purchase_order)
+        with pytest.raises(HookNotFoundError):
+            await resume_hook_by_id(run_id, "hook_nope_9", {}, storage=storage)
+        hook_id = _hook_ids(await storage.get_events(run_id))[0]
+        await resume_hook_by_id(run_id, hook_id, {"amount": 1}, storage=storage)
+        with pytest.raises(HookAlreadyReceivedError):
+            await resume_hook_by_id(run_id, hook_id, {"amount": 2}, storage=storage)

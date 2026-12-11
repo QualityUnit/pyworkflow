@@ -240,6 +240,23 @@ else:
     print(f"Failed: {result.error}")
 ```
 
+### Resuming by ID from your own authorized code
+
+If your application authorizes the request itself, for example it looked the run
+up from the signed-in user's session, it can resume a hook of that run without
+the token:
+
+```python
+from pyworkflow import resume_hook_by_id
+
+run_id = session.run_id  # from your own database, never from the request
+await resume_hook_by_id(run_id, hook_id, payload)
+```
+
+This skips the token check, so the `run_id` must come from trusted server-side
+state. For webhooks and links you hand to third parties, use `resume_hook()`
+with the token.
+
 ### Token Format
 
 A hook token is a bearer credential: whoever holds it can resume the hook. Each

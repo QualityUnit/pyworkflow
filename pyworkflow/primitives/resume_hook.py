@@ -325,7 +325,7 @@ async def resume_hook(
     return await _deliver_hook_payload(run_id, hook_id, payload, storage, events)
 
 
-async def _resume_hook_trusted(
+async def resume_hook_by_id(
     run_id: str,
     hook_id: str,
     payload: Any,
@@ -333,12 +333,34 @@ async def _resume_hook_trusted(
     storage: StorageBackend | None = None,
 ) -> ResumeResult:
     """
-    Resume a hook identified by run_id and hook_id, without a token.
+    Resume a hook identified by run_id and hook_id, without its token.
 
-    For trusted server-side callers only: the operator CLI (which already holds
-    storage credentials) and pyworkflow's own stream dispatcher. Never call it
-    with identifiers taken from an untrusted request; use :func:`resume_hook`
-    with the hook's token for that.
+    This skips the token check. Use it only where the caller has already
+    decided that the request may resume this run's hook, for example:
+
+    - an application that looked the run up from its own authenticated
+      state (a user's session, a tenant-scoped record) and resumes a hook of
+      that run;
+    - operator tooling that already holds storage credentials (the CLI);
+    - pyworkflow's own internal dispatch.
+
+    The run_id must come from trusted server-side state, never from the
+    request. For webhooks and links handed to third parties, use
+    :func:`resume_hook` with the hook's token.
+
+    Args:
+        run_id: The workflow run ID, from trusted server-side state
+        hook_id: The hook ID within that run
+        payload: Data to send to the workflow
+        storage: Storage backend. If None, uses the configured default.
+
+    Returns:
+        ResumeResult with run_id, hook_id, and status
+
+    Raises:
+        HookNotFoundError: If the run has no such hook
+        HookExpiredError: If the hook has expired
+        HookAlreadyReceivedError: If the hook was already resumed
     """
     storage = _resolve_storage(storage)
     events = await storage.get_events(run_id)

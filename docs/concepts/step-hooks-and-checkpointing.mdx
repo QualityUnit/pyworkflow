@@ -265,9 +265,11 @@ In `flow_session_management_service.py`, remove the entire
 `if runtime_cache.is_pending_tool_call(hook_id): …` branch. With the tool now a
 real `step_hook`, `hook_id` is `step_hook_<name>_<n>` and the **existing**
 `pyworkflow.resume_hook(token, payload_data)` path (already in that method)
-handles it. No sniffing, one protocol. The method must pass the token the
-widget received from `on_created`: hook tokens carry a per-hook secret, so a
-`f"{run_id}:{hook_id}"` built on the server no longer resumes a hook.
+handles it. No sniffing, one protocol. Hook tokens carry a per-hook secret, so a
+`f"{run_id}:{hook_id}"` built on the server no longer resumes a hook: the method
+either passes the token the widget received from `on_created`, or, since it has
+already authorized the request against the session's `run_id`, calls
+`pyworkflow.resume_hook_by_id(run_id, hook_id, payload)`.
 
 **D. Delete the dead Redis plumbing.**
 Remove from `runtime_cache_repository.py` (and its interface

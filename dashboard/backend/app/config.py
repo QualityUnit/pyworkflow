@@ -27,6 +27,9 @@ class Settings(BaseSettings):
         env_prefix = "DASHBOARD_"
         env_file = ".env"
         env_file_encoding = "utf-8"
+        # The project's .env is shared with docker compose and holds other
+        # variables (e.g. generated credentials); only DASHBOARD_* keys apply.
+        extra = "ignore"
 
 
 settings = Settings()

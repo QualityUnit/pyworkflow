@@ -7,7 +7,7 @@ This example demonstrates continue_as_new() with Celery workers:
 - Tracking workflow chains across distributed workers
 
 Prerequisites:
-1. Redis running: docker run -d -p 6379:6379 redis
+1. Redis running: docker run -d -p 127.0.0.1:6379:6379 redis
 2. Start Celery worker:
    celery -A pyworkflow.celery.tasks worker -Q pyworkflow.workflows,pyworkflow.steps,pyworkflow.schedules -l info
 

@@ -9,7 +9,7 @@ import random
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from croniter import croniter
+from croniter import CroniterBadDateError, croniter
 
 from pyworkflow.storage.schemas import CalendarSpec, ScheduleSpec
 from pyworkflow.utils.duration import parse_duration
@@ -95,7 +95,7 @@ def _next_cron_time(
     cron_expr: str,
     base_time: datetime,
     tz: ZoneInfo,
-) -> datetime:
+) -> datetime | None:
     """
     Calculate next cron execution time.
 
@@ -105,13 +105,20 @@ def _next_cron_time(
         tz: Timezone
 
     Returns:
-        Next cron execution time
+        Next cron execution time, or None if the expression never matches
+        again (e.g. "0 0 31 2 *", or a year field in the past)
     """
     if base_time.tzinfo is None:
         base_time = base_time.replace(tzinfo=tz)
 
     cron = croniter(cron_expr, base_time)
-    return cron.get_next(datetime)
+    try:
+        return cron.get_next(datetime)
+    except CroniterBadDateError:
+        # croniter >= 7 raises for expressions with no future match (croniter 6
+        # mis-expanded some of them, e.g. "31/5" in the day field, to the whole
+        # field). Treat it as a schedule that has no further runs.
+        return None
 
 
 def _next_interval_time(
@@ -335,6 +342,10 @@ def validate_cron_expression(cron_expr: str) -> bool:
     Args:
         cron_expr: Cron expression to validate
 
+    An expression that is syntactically valid but can never match again
+    (e.g. "0 0 31 2 *") is rejected too, so it cannot create a schedule that
+    never fires.
+
     Returns:
         True if valid, False otherwise
 
@@ -345,9 +356,10 @@ def validate_cron_expression(cron_expr: str) -> bool:
         False
     """
     try:
-        croniter(cron_expr)
+        croniter(cron_expr).get_next(datetime)
         return True
     except (ValueError, KeyError):
+        # CroniterBadDateError is a ValueError subclass.
         return False
 
 

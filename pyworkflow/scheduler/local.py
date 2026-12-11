@@ -119,7 +119,15 @@ class LocalScheduler:
             logger.debug(f"Found {len(due_schedules)} due schedule(s)")
 
         for schedule in due_schedules:
-            await self._process_schedule(schedule, now)
+            # One broken schedule must not block the others due in this tick.
+            try:
+                await self._process_schedule(schedule, now)
+            except Exception as e:
+                logger.error(
+                    "Failed to process schedule",
+                    schedule_id=schedule.schedule_id,
+                    error=str(e),
+                )
 
     async def _process_schedule(self, schedule: Schedule, now: datetime) -> None:
         """
@@ -243,6 +251,14 @@ class LocalScheduler:
         due_schedules = await self.storage.get_due_schedules(now)
 
         for schedule in due_schedules:
-            await self._process_schedule(schedule, now)
+            # One broken schedule must not block the others due in this tick.
+            try:
+                await self._process_schedule(schedule, now)
+            except Exception as e:
+                logger.error(
+                    "Failed to process schedule",
+                    schedule_id=schedule.schedule_id,
+                    error=str(e),
+                )
 
         return len(due_schedules)

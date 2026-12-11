@@ -8,12 +8,14 @@ When a signal is published, the dispatcher:
 """
 
 import contextlib
+import dataclasses
 from typing import Any
 
 from loguru import logger
 from pydantic import ValidationError
 
 from pyworkflow.streams.registry import get_steps_for_stream, list_stream_steps
+from pyworkflow.streams.scope import normalize_stream_run_id, same_scope
 from pyworkflow.streams.signal import Signal
 from pyworkflow.streams.step_context import StreamStepContext
 
@@ -34,9 +36,11 @@ async def _set_subscription_status(
 
 async def dispatch_signal(signal: Signal, storage: Any) -> None:
     """
-    Dispatch a signal to all subscribed stream steps.
+    Dispatch a signal to the subscribed stream steps of its stream run.
 
-    1. Find steps subscribed to this signal_type on this stream
+    1. Find steps subscribed to this signal_type on this stream, in the
+       signal's stream run only (an unscoped signal only matches unscoped
+       subscriptions)
     2. Validate payload against schema if defined
     3. Invoke on_signal callback for each
     4. If ctx.resume() was called, trigger workflow resume
@@ -45,24 +49,37 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
         signal: The published signal
         storage: Storage backend
     """
-    # Find waiting steps from storage
-    waiting_steps = await storage.get_waiting_steps(
-        signal.stream_id, signal.signal_type, stream_run_id=signal.stream_run_id
+    scope = normalize_stream_run_id(signal.stream_run_id)
+    if signal.stream_run_id != scope:
+        signal = dataclasses.replace(signal, stream_run_id=scope)
+
+    # Find waiting steps from storage. The scope filter is re-applied here so
+    # a backend that ignores ``stream_run_id`` can never widen delivery.
+    waiting_steps = _in_scope(
+        await storage.get_waiting_steps(signal.stream_id, signal.signal_type, stream_run_id=scope),
+        scope,
     )
 
     # Fallback: if no DB subscriptions exist, auto-register from in-memory registry.
     # Only do this if there are also no subscriptions in ANY status (e.g. "running")
     # to avoid creating duplicate subscriptions when a step is currently executing.
+    all_subs: list[dict] = []
     if not waiting_steps:
-        all_subs = await storage.get_subscriptions_for_stream(
-            signal.stream_id, signal.signal_type, stream_run_id=signal.stream_run_id
-        )
-        if not all_subs:
+        try:
+            all_subs = _in_scope(
+                await storage.get_subscriptions_for_stream(
+                    signal.stream_id, signal.signal_type, stream_run_id=scope
+                ),
+                scope,
+            )
+        except NotImplementedError:
+            all_subs = []
+        if not all_subs and await _may_auto_register(signal.stream_id, scope, storage):
             waiting_steps = await _ensure_subscriptions_from_registry(
                 signal.stream_id,
                 signal.signal_type,
                 storage,
-                stream_run_id=signal.stream_run_id,
+                stream_run_id=scope,
             )
 
     if not waiting_steps:
@@ -72,15 +89,21 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
         # running step) or by _drain_pending_signals_for_step() when the
         # step transitions back to "waiting".  Use DEBUG to avoid noisy
         # warnings for this expected scenario.
-        has_running = any(s.get("status") == "running" for s in (all_subs or []))
+        has_running = any(s.get("status") == "running" for s in all_subs)
         log_fn = logger.debug if has_running else logger.warning
         log_fn(
             f"No waiting steps for {signal.signal_type} on {signal.stream_id} "
-            f"(stream_run_id={signal.stream_run_id})"
-            + (" — signal queued for running step inbox" if has_running else ""),
+            f"(stream_run_id={scope})"
+            + (" — signal queued for running step inbox" if has_running else "")
+            + (
+                " — unscoped signals are only delivered to unscoped subscriptions; "
+                "pass stream_run_id=... or broadcast=True to reach stream runs"
+                if scope is None and not has_running
+                else ""
+            ),
             stream_id=signal.stream_id,
             signal_type=signal.signal_type,
-            stream_run_id=signal.stream_run_id,
+            stream_run_id=scope,
         )
         return
 
@@ -107,7 +130,56 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
 
     # After all step dispatches for this signal, check if the stream
     # aggregate became terminal and resume the parent @workflow via hook.
-    await _maybe_resume_stream_parent(signal.stream_id, signal.stream_run_id, storage)
+    await _maybe_resume_stream_parent(signal.stream_id, scope, storage)
+
+
+def _in_scope(rows: list[dict] | None, scope: str | None) -> list[dict]:
+    """Keep only subscription rows that belong to ``scope``.
+
+    Rows without a ``stream_run_id`` key count as unscoped.
+    """
+    return [row for row in rows or [] if same_scope(row.get("stream_run_id"), scope)]
+
+
+async def _may_auto_register(stream_id: str, scope: str | None, storage: Any) -> bool:
+    """Whether the registry fallback may create subscriptions for ``scope``.
+
+    An unscoped signal on a stream that is driven by scoped stream runs must
+    not conjure up a new unscoped subscription (and run a step lifecycle with
+    the payload) just because no unscoped subscriber exists.
+    """
+    if scope is not None:
+        return True
+    try:
+        states = await storage.get_subscription_states(stream_id, None)
+    except NotImplementedError:
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[dispatch_signal] could not inspect subscriptions of {stream_id}: {e}")
+        return False
+    return not any(normalize_stream_run_id(s.get("stream_run_id")) for s in states or [])
+
+
+async def _resolve_receiver_run_id(
+    stream_id: str, step_run_id: str, scope: str | None, storage: Any
+) -> str:
+    """Run identity a receiving stream step executes under.
+
+    This is the parent ``@workflow`` run that owns the step's stream run, as
+    recorded by ``run_stream_workflow``; never the emitter's run. Falls back to
+    the step's own ``step_run_id`` when the owner is unknown.
+    """
+    if scope is not None:
+        try:
+            owner = await storage.get_stream_parent_run_id(stream_id, scope)
+        except NotImplementedError:
+            owner = None
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[dispatch_signal] parent run lookup failed for {scope}: {e}")
+            owner = None
+        if owner:
+            return str(owner)
+    return step_run_id
 
 
 async def _maybe_resume_stream_parent(
@@ -224,6 +296,25 @@ async def _dispatch_to_step(
         storage=storage,
     )
 
+    # The callback runs inside the receiving step's stream run (so emit()
+    # without an explicit target stays in that run) and under the receiving
+    # step's run identity, not the emitter's.
+    scope = signal.stream_run_id
+    receiver_run_id = await _resolve_receiver_run_id(signal.stream_id, step_run_id, scope, storage)
+
+    from pyworkflow.context import reset_context, set_context
+    from pyworkflow.context.local import LocalContext
+    from pyworkflow.streams.context import reset_stream_run_id, set_stream_run_id
+
+    scope_token = set_stream_run_id(scope)
+    wf_ctx_token = set_context(
+        LocalContext(
+            run_id=receiver_run_id,
+            workflow_name=signal.stream_id,
+            storage=storage,
+            durable=False,
+        )
+    )
     # Invoke the on_signal callback
     try:
         await step_meta.on_signal(validated_signal, ctx)
@@ -233,6 +324,11 @@ async def _dispatch_to_step(
             signal_id=signal.signal_id,
             step_run_id=step_run_id,
         )
+    finally:
+        with contextlib.suppress(Exception):
+            reset_context(wf_ctx_token)
+        with contextlib.suppress(Exception):
+            reset_stream_run_id(scope_token)
 
     # Acknowledge signal
     await storage.acknowledge_signal(signal.signal_id, step_run_id)
@@ -283,13 +379,14 @@ async def _dispatch_to_step(
 
     # If resume was requested, trigger workflow resume
     if ctx.should_resume:
-        await _resume_step(step_run_id, validated_signal, storage)
+        await _resume_step(step_run_id, validated_signal, storage, receiver_run_id=receiver_run_id)
 
 
 async def _resume_step(
     step_run_id: str,
     signal: Signal,
     storage: Any,
+    receiver_run_id: str | None = None,
 ) -> None:
     """
     Execute a stream step's lifecycle function after on_signal called ctx.resume().
@@ -341,12 +438,18 @@ async def _resume_step(
 
     # Set up a transient pyworkflow workflow context so emit() can resolve
     # source_run_id and tools that call get_context() (e.g. query_run_events)
-    # see the parent workflow's run_id and storage.
+    # see the run that owns this step's stream run. The emitter's run
+    # (signal.source_run_id) is deliberately not used: it may belong to a
+    # different workflow than the one this step works for.
     from pyworkflow.context import reset_context, set_context
     from pyworkflow.context.local import LocalContext
 
+    if receiver_run_id is None:
+        receiver_run_id = await _resolve_receiver_run_id(
+            signal.stream_id, step_run_id, signal.stream_run_id, storage
+        )
     wf_ctx = LocalContext(
-        run_id=signal.source_run_id or step_run_id,
+        run_id=receiver_run_id,
         workflow_name=signal.stream_id,
         storage=storage,
         durable=False,
@@ -412,7 +515,13 @@ async def _drain_pending_signals_for_step(
     storage: Any,
 ) -> None:
     """Re-dispatch any unacknowledged signals for this step that were
-    published while it was in ``running`` state."""
+    published while it was in ``running`` state.
+
+    ``stream_run_id`` is the scope of the step's subscription. Only signals of
+    exactly that scope are redelivered, and they keep that scope: an unscoped
+    step never picks up scoped signals and vice versa.
+    """
+    scope = normalize_stream_run_id(stream_run_id)
     try:
         pending = await storage.get_pending_signals(stream_id, step_run_id)
     except NotImplementedError:
@@ -420,9 +529,9 @@ async def _drain_pending_signals_for_step(
     if not pending:
         return
     for row in pending:
-        # Only signals belonging to the same stream_run_id should re-fire
-        # this step instance.
-        if stream_run_id is not None and row.get("stream_run_id") != stream_run_id:
+        # get_pending_signals() returns every unacknowledged signal of the
+        # subscribed types on the stream, across all stream runs.
+        if not same_scope(row.get("stream_run_id"), scope):
             continue
         try:
             pending_signal = Signal(
@@ -432,12 +541,12 @@ async def _drain_pending_signals_for_step(
                 payload=row.get("payload") or {},
                 sequence=row.get("sequence", 0),
                 source_run_id=row.get("source_run_id"),
-                stream_run_id=row.get("stream_run_id"),
+                stream_run_id=scope,
                 metadata=row.get("metadata") or {},
             )
             logger.info(
                 f"[drain_pending] redelivering {pending_signal.signal_type} "
-                f"to {step_run_id} (stream_run_id={stream_run_id})"
+                f"to {step_run_id} (stream_run_id={scope})"
             )
             await dispatch_signal(pending_signal, storage)
         except Exception as e:  # noqa: BLE001
@@ -517,6 +626,7 @@ async def _ensure_subscriptions_from_registry(
                     "step_run_id": step_run_id,
                     "signal_types": step_meta.signal_types,
                     "status": "waiting",
+                    "stream_run_id": stream_run_id,
                 }
             )
             logger.info(

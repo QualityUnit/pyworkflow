@@ -58,6 +58,8 @@ class InMemoryStorageBackend(StorageBackend):
         self._subscriptions: dict[tuple[str, str], dict] = {}  # (stream_id, step_run_id) -> sub
         self._acknowledgments: set[tuple[str, str]] = set()  # (signal_id, step_run_id)
         self._checkpoints: dict[str, dict] = {}  # step_run_id -> checkpoint data
+        # (stream_id, stream_run_id) -> owning @workflow run_id
+        self._stream_parent_runs: dict[tuple[str, str], str] = {}
 
     # Workflow Run Operations
 
@@ -824,10 +826,8 @@ class InMemoryStorageBackend(StorageBackend):
             for (sid, _), sub in self._subscriptions.items():
                 if sid != stream_id:
                     continue
-                if stream_run_id is not None and sub.get("stream_run_id") not in (
-                    stream_run_id,
-                    None,
-                ):
+                # Exact scope match; None means "every stream run" here.
+                if stream_run_id is not None and sub.get("stream_run_id") != stream_run_id:
                     continue
                 result.append(
                     {
@@ -911,10 +911,8 @@ class InMemoryStorageBackend(StorageBackend):
                     continue
                 if signal_type not in sub["signal_types"]:
                     continue
-                if stream_run_id is not None and sub.get("stream_run_id") not in (
-                    stream_run_id,
-                    None,
-                ):
+                # Exact scope match: None selects unscoped subscriptions only.
+                if sub.get("stream_run_id") != stream_run_id:
                     continue
                 result.append(sub)
             return result
@@ -933,13 +931,30 @@ class InMemoryStorageBackend(StorageBackend):
                     continue
                 if signal_type not in sub["signal_types"]:
                     continue
-                if stream_run_id is not None and sub.get("stream_run_id") not in (
-                    stream_run_id,
-                    None,
-                ):
+                # Exact scope match: None selects unscoped subscriptions only.
+                if sub.get("stream_run_id") != stream_run_id:
                     continue
                 result.append(sub)
             return result
+
+    async def set_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+    ) -> None:
+        """Record the @workflow run that owns a stream run."""
+        with self._lock:
+            self._stream_parent_runs[(stream_id, stream_run_id)] = parent_run_id
+
+    async def get_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+    ) -> str | None:
+        """Return the @workflow run that owns a stream run, if recorded."""
+        with self._lock:
+            return self._stream_parent_runs.get((stream_id, stream_run_id))
 
     async def update_subscription_status(
         self,
@@ -1021,6 +1036,7 @@ class InMemoryStorageBackend(StorageBackend):
             self._subscriptions.clear()
             self._acknowledgments.clear()
             self._checkpoints.clear()
+            self._stream_parent_runs.clear()
 
     def __len__(self) -> int:
         """Return total number of workflow runs."""

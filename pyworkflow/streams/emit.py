@@ -2,15 +2,47 @@
 emit() function for publishing signals to streams.
 
 Signals can be emitted from workflows, steps, or externally.
+
+Delivery is scoped by ``stream_run_id`` (see :mod:`pyworkflow.streams.scope`):
+a signal only reaches subscriptions of the stream run it is scoped to. Inside
+a stream-workflow body, ``init``, an ``on_signal`` callback or a stream-step
+lifecycle, the current stream run is picked up from context automatically.
 """
 
 import uuid
-from typing import Any
+from typing import Any, Literal, overload
 
 from loguru import logger
 from pydantic import BaseModel
 
+from pyworkflow.streams.scope import normalize_stream_run_id
 from pyworkflow.streams.signal import Signal
+
+
+@overload
+async def emit(
+    stream_id: str,
+    signal_type: str,
+    payload: Any = None,
+    *,
+    storage: Any = None,
+    metadata: dict[str, Any] | None = None,
+    stream_run_id: str | None = None,
+    broadcast: Literal[False] = False,
+) -> Signal: ...
+
+
+@overload
+async def emit(
+    stream_id: str,
+    signal_type: str,
+    payload: Any = None,
+    *,
+    storage: Any = None,
+    metadata: dict[str, Any] | None = None,
+    stream_run_id: None = None,
+    broadcast: Literal[True],
+) -> list[Signal]: ...
 
 
 async def emit(
@@ -21,7 +53,8 @@ async def emit(
     storage: Any = None,
     metadata: dict[str, Any] | None = None,
     stream_run_id: str | None = None,
-) -> Signal:
+    broadcast: bool = False,
+) -> Signal | list[Signal]:
     """
     Publish a signal to a stream.
 
@@ -30,22 +63,39 @@ async def emit(
     - Step code (auto-detects storage from context)
     - External code (requires explicit storage parameter)
 
+    Scoping:
+    - ``stream_run_id`` given: delivered only to that stream run.
+    - Omitted inside a stream-workflow body, ``init``, ``on_signal`` callback
+      or stream-step lifecycle: delivered only to the current stream run.
+    - Omitted anywhere else: the signal is unscoped and is delivered only to
+      unscoped subscriptions, never to any stream run.
+    - ``broadcast=True``: one scoped copy is published to every stream run
+      that has a live subscription on this stream (plus one unscoped copy if
+      unscoped subscriptions exist). Returns the list of published signals.
+
     Args:
         stream_id: Target stream identifier
         signal_type: Signal type (e.g., "task.created")
         payload: Signal payload data
         storage: Storage backend (uses configured default if not provided)
         metadata: Optional signal metadata
+        stream_run_id: Explicit target stream run
+        broadcast: Deliver to every stream run on the stream (explicit opt-in)
 
     Returns:
-        The published Signal with assigned sequence number
+        The published Signal with assigned sequence number, or the list of
+        published copies when ``broadcast=True``.
 
     Examples:
-        # From workflow code
+        # From a stream body / step: scoped to the current stream run
         await emit("agent_comms", "task.created", {"task_id": "t1"})
 
-        # Externally with explicit storage
-        await emit("agent_comms", "task.created", payload, storage=my_storage)
+        # Externally, targeting one stream run
+        await emit("agent_comms", "task.created", payload,
+                   storage=my_storage, stream_run_id="job_42")
+
+        # Intentional fan-out to every stream run
+        await emit("agent_comms", "config.reloaded", {}, broadcast=True)
     """
     # Resolve storage
     if storage is None:
@@ -65,12 +115,73 @@ async def emit(
     else:
         payload_data = payload
 
-    # Resolve source run_id from context if available
-    source_run_id = _get_source_run_id()
+    if broadcast:
+        if stream_run_id is not None:
+            raise ValueError(
+                "emit(): pass either stream_run_id or broadcast=True, not both. "
+                "broadcast=True already targets every stream run."
+            )
+        scopes = await _broadcast_scopes(stream_id, storage)
+        return [
+            await _publish_and_dispatch(
+                stream_id=stream_id,
+                signal_type=signal_type,
+                payload_data=payload_data,
+                storage=storage,
+                metadata=metadata,
+                stream_run_id=scope,
+            )
+            for scope in scopes
+        ]
 
     # Resolve stream_run_id from context if not explicitly provided
     if stream_run_id is None:
         stream_run_id = _get_stream_run_id()
+
+    return await _publish_and_dispatch(
+        stream_id=stream_id,
+        signal_type=signal_type,
+        payload_data=payload_data,
+        storage=storage,
+        metadata=metadata,
+        stream_run_id=normalize_stream_run_id(stream_run_id),
+    )
+
+
+async def _broadcast_scopes(stream_id: str, storage: Any) -> list[str | None]:
+    """Distinct scopes of the live subscriptions on a stream.
+
+    Falls back to a single unscoped publish when the backend cannot enumerate
+    subscriptions (such backends only hold unscoped subscriptions) or when
+    nothing is subscribed yet.
+    """
+    try:
+        states = await storage.get_subscription_states(stream_id, None)
+    except NotImplementedError:
+        return [None]
+
+    scopes: list[str | None] = []
+    for state in states or []:
+        if state.get("status") in ("terminated", "completed"):
+            continue
+        scope = normalize_stream_run_id(state.get("stream_run_id"))
+        if scope not in scopes:
+            scopes.append(scope)
+    return scopes or [None]
+
+
+async def _publish_and_dispatch(
+    *,
+    stream_id: str,
+    signal_type: str,
+    payload_data: Any,
+    storage: Any,
+    metadata: dict[str, Any] | None,
+    stream_run_id: str | None,
+) -> Signal:
+    """Persist one signal with a fixed scope and dispatch it."""
+    # Resolve source run_id from context if available
+    source_run_id = _get_source_run_id()
 
     # Create signal
     signal_id = f"sig_{uuid.uuid4().hex[:16]}"

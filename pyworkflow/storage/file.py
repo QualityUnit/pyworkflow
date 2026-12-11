@@ -1248,6 +1248,7 @@ class FileStorageBackend(StorageBackend):
                     "step_run_id": step_run_id,
                     "signal_types": signal_types,
                     "status": "waiting",
+                    "stream_run_id": stream_run_id,
                     "created_at": datetime.now(UTC).isoformat(),
                 }
                 sub_file.write_text(json.dumps(sub_data, indent=2))
@@ -1269,7 +1270,12 @@ class FileStorageBackend(StorageBackend):
                 if not content.strip():
                     continue
                 sub = json.loads(content)
+                # Exact scope match: None selects unscoped subscriptions only.
+                # Files written before scopes were stored count as unscoped.
+                if sub.get("stream_run_id") != stream_run_id:
+                    continue
                 if sub.get("status") == "waiting" and signal_type in sub.get("signal_types", []):
+                    sub.setdefault("stream_run_id", None)
                     result.append(sub)
             return result
 

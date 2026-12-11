@@ -81,6 +81,8 @@ async def order_pipeline():
   The stream name defaults to the function name when `name=` is omitted. Every `@stream_step` with matching `stream="..."` subscribes to this channel.
 </Note>
 
+The body (and the optional `init` callback) runs inside its stream run, so `emit()` calls there are delivered only to this stream run's steps. See [Stream-Run Isolation](#stream-run-isolation).
+
 ## Running from a Parent Workflow
 
 Stream workflows are driven from inside a regular `@workflow` via `run_stream_workflow()`. This is what gives them durability: the parent workflow records the stream run, suspends via `hook()` between signals, and the dispatcher resumes the parent once the stream reaches a terminal aggregate state.
@@ -105,6 +107,38 @@ async def agent_run(job_id: str):
     planner_output = result.get_result("planner")
     return {"job_id": job_id, "planner": planner_output}
 ```
+
+## Stream-Run Isolation
+
+Every `stream_run_id` is an isolation boundary. When several runs of the same stream workflow are active at once (for example, one per tenant or job), a signal only reaches the subscriptions of the stream run it is scoped to.
+
+`emit()` resolves the scope like this:
+
+| Where `emit()` is called | Scope |
+|---|---|
+| Stream-workflow body, `init`, an `on_signal` callback, or a stream-step lifecycle | The current stream run (automatic) |
+| Anywhere, with `stream_run_id="..."` | That stream run |
+| Anywhere else, without `stream_run_id` (ordinary `@workflow`/`@step` code, external callers) | Unscoped: delivered only to unscoped subscriptions, never to a stream run |
+| `broadcast=True` | Every stream run with a live subscription on the stream (explicit opt-in) |
+
+```python
+# Inside the body / steps: no stream_run_id needed, stays in this run.
+await emit("order_pipeline", "pipeline.started", {})
+
+# From outside a stream run (an API handler, another workflow): target one run.
+await emit("order_pipeline", "order.cancelled", {"order_id": oid},
+           stream_run_id=f"stream_{job_id}")
+
+# Intentional fan-out to every active stream run. Publishes one scoped
+# copy per stream run and returns the list of signals.
+await emit("order_pipeline", "config.reloaded", {}, broadcast=True)
+```
+
+Stream steps run under the identity of the `@workflow` run that owns their stream run (`get_context().run_id`), never under the identity of whoever emitted the signal.
+
+<Warning>
+  **Upgrading from 0.4.2 or earlier.** Before this change, an `emit()` without a resolvable `stream_run_id` was delivered to the waiting steps of *every* stream run on that stream. Emits from the stream body, `init` and `on_signal` are now scoped to their own stream run automatically, so the documented patterns need no changes. Code outside a stream run that relied on the fan-out (for example, an external producer emitting without `stream_run_id` to reach running streams) must now pass `stream_run_id=...` for a single run or `broadcast=True` for all of them. Otherwise the signal reaches only unscoped subscriptions, and the dispatcher logs a warning saying so.
+</Warning>
 
 ### Signature
 
@@ -194,7 +228,12 @@ Stream workflows are fully supported on:
 - **Citus** — inherits from Postgres, with reference-table distribution
 - **InMemory** — for unit tests
 
-Other SQL backends (SQLite, MySQL) and NoSQL backends (DynamoDB, Cassandra) accept the stream API for signature compatibility but do **not** scope subscriptions by `stream_run_id`. Running concurrent stream runs on those backends will cross-contaminate subscription state — stick to Postgres/Citus for production streams.
+The other backends do not support `run_stream_workflow()`, but keep signals isolated in the parts of the stream API they do implement:
+
+- **File** and **DynamoDB** store each subscription's `stream_run_id` and match it exactly.
+- **SQLite**, **MySQL** and **Cassandra** have no `stream_run_id` column for subscriptions. They support unscoped streams only and refuse scoped subscriptions (`NotImplementedError`), so a scoped signal is never delivered to a subscription of another stream run.
+
+Use Postgres/Citus for production stream workflows.
 
 ## Scheduled Signals
 

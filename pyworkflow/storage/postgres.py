@@ -24,6 +24,7 @@ import asyncpg
 from loguru import logger
 
 from pyworkflow.engine.events import Event, EventType
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID as _UNSCOPED_STREAM_RUN_ID
 from pyworkflow.storage.base import StorageBackend
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
@@ -1917,10 +1918,10 @@ class PostgresStorageBackend(StorageBackend):
         pool = await self._get_pool()
         now = datetime.now(UTC)
         # stream_run_id is part of the signals PK and cannot be NULL.
-        # Coerce missing values to a sentinel so legacy emit() callers
-        # (which never passed stream_run_id) keep working.
+        # Store unscoped signals under a placeholder; readers map it back
+        # to "unscoped" (pyworkflow.streams.scope.normalize_stream_run_id).
         if not stream_run_id:
-            stream_run_id = "__none__"
+            stream_run_id = _UNSCOPED_STREAM_RUN_ID
 
         async with pool.acquire() as conn:
             # Get next sequence number (scoped per stream_run_id)
@@ -2170,6 +2171,47 @@ class PostgresStorageBackend(StorageBackend):
                 return (row["parent_run_id"], row["parent_hook_token"])
             return None
 
+    async def set_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+    ) -> None:
+        """Record the @workflow run that owns a stream run (before its hook exists)."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE stream_subscriptions
+                   SET parent_run_id = $3
+                 WHERE stream_id = $1 AND stream_run_id = $2
+                """,
+                stream_id,
+                stream_run_id,
+                parent_run_id,
+            )
+
+    async def get_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+    ) -> str | None:
+        """Return the @workflow run that owns a stream run, if recorded."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT parent_run_id
+                  FROM stream_subscriptions
+                 WHERE stream_id = $1 AND stream_run_id = $2
+                   AND parent_run_id IS NOT NULL
+                 LIMIT 1
+                """,
+                stream_id,
+                stream_run_id,
+            )
+            return row["parent_run_id"] if row else None
+
     async def get_subscription_states(
         self,
         stream_id: str,
@@ -2298,7 +2340,7 @@ class PostgresStorageBackend(StorageBackend):
             if stream_run_id is not None:
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1 AND status IN ('waiting', 'suspended')
                       AND stream_run_id = $2
@@ -2307,13 +2349,16 @@ class PostgresStorageBackend(StorageBackend):
                     stream_run_id,
                 )
             else:
+                # Unscoped signals only match unscoped subscriptions.
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1 AND status IN ('waiting', 'suspended')
+                      AND (stream_run_id IS NULL OR stream_run_id = $2)
                     """,
                     stream_id,
+                    _UNSCOPED_STREAM_RUN_ID,
                 )
 
         result = []
@@ -2327,6 +2372,7 @@ class PostgresStorageBackend(StorageBackend):
                         "signal_types": signal_types,
                         "status": row["status"],
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                        "stream_run_id": row["stream_run_id"],
                     }
                 )
         return result
@@ -2344,7 +2390,7 @@ class PostgresStorageBackend(StorageBackend):
             if stream_run_id is not None:
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1 AND stream_run_id = $2
                     """,
@@ -2352,13 +2398,16 @@ class PostgresStorageBackend(StorageBackend):
                     stream_run_id,
                 )
             else:
+                # Unscoped signals only match unscoped subscriptions.
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1
+                      AND (stream_run_id IS NULL OR stream_run_id = $2)
                     """,
                     stream_id,
+                    _UNSCOPED_STREAM_RUN_ID,
                 )
 
         result = []
@@ -2372,6 +2421,7 @@ class PostgresStorageBackend(StorageBackend):
                         "signal_types": signal_types,
                         "status": row["status"],
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                        "stream_run_id": row["stream_run_id"],
                     }
                 )
         return result

@@ -16,7 +16,7 @@ from typing import Any
 import aiomysql
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -38,6 +38,13 @@ RUN_SUMMARY_COLUMNS = (
     "error, idempotency_key, max_duration, recovery_attempts, max_recovery_attempts, "
     "recover_on_worker_loss, parent_run_id, nesting_depth, continued_from_run_id, "
     "continued_to_run_id"
+)
+
+
+_SCOPED_SUBSCRIPTIONS_UNSUPPORTED = (
+    "{backend} does not persist stream_run_id on stream subscriptions, so it cannot keep "
+    "stream runs isolated. Only unscoped streams are supported on this backend; use the "
+    "PostgreSQL/Citus backend for stream workflows."
 )
 
 
@@ -1646,6 +1653,10 @@ class MySQLStorageBackend(StorageBackend):
         """Publish a signal to a stream."""
         pool = self._ensure_connected()
         now = datetime.now(UTC)
+        # stream_run_id is part of the signals primary key and cannot be NULL;
+        # unscoped signals are stored under a placeholder (read back as unscoped).
+        if not stream_run_id:
+            stream_run_id = UNSCOPED_STREAM_RUN_ID
 
         async with pool.acquire() as conn, conn.cursor() as cur:
             # Get next sequence number (scoped per stream_run_id)
@@ -1721,6 +1732,10 @@ class MySQLStorageBackend(StorageBackend):
         stream_run_id: str | None = None,
     ) -> None:
         """Register a stream step's subscription to signal types."""
+        if stream_run_id is not None:
+            raise NotImplementedError(
+                _SCOPED_SUBSCRIPTIONS_UNSUPPORTED.format(backend=type(self).__name__)
+            )
         pool = self._ensure_connected()
         now = datetime.now(UTC)
 
@@ -1741,6 +1756,10 @@ class MySQLStorageBackend(StorageBackend):
         stream_run_id: str | None = None,
     ) -> list[dict]:
         """Get step_run_ids waiting for a specific signal type on a stream."""
+        if stream_run_id is not None:
+            # Subscriptions here are all unscoped (see register_stream_subscription),
+            # so none of them belongs to a stream run.
+            return []
         pool = self._ensure_connected()
 
         async with pool.acquire() as conn, conn.cursor() as cur:

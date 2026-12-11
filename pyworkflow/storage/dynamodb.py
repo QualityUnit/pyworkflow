@@ -1733,6 +1733,8 @@ class DynamoDBStorageBackend(StorageBackend):
                         "step_run_id": step_run_id,
                         "signal_types": json.dumps(signal_types),
                         "status": "waiting",
+                        # Omitted (unscoped) when None.
+                        "stream_run_id": stream_run_id,
                         "created_at": now,
                     }
                 ),
@@ -1760,6 +1762,11 @@ class DynamoDBStorageBackend(StorageBackend):
                 item = self._item_to_dict(item_raw)
                 if item.get("status") != "waiting":
                     continue
+                # Exact scope match: None selects unscoped subscriptions only.
+                # Items written before scopes were stored count as unscoped.
+                item_scope = item.get("stream_run_id") or None
+                if item_scope != stream_run_id:
+                    continue
                 types = json.loads(item.get("signal_types", "[]"))
                 if signal_type in types:
                     result.append(
@@ -1769,6 +1776,7 @@ class DynamoDBStorageBackend(StorageBackend):
                             "signal_types": types,
                             "status": item["status"],
                             "created_at": item["created_at"],
+                            "stream_run_id": item_scope,
                         }
                     )
             return result

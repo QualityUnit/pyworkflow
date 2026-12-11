@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from pyworkflow.streams.checkpoint import get_checkpoint_backend
+from pyworkflow.streams.scope import normalize_stream_run_id, same_scope
 from pyworkflow.streams.signal import Signal
 
 # Context variables for stream step execution
@@ -184,6 +185,11 @@ def set_stream_run_id(stream_run_id: str | None) -> Any:
     return _current_stream_run_id.set(stream_run_id)
 
 
+def reset_stream_run_id(token: Any) -> None:
+    """Restore the stream run ID that was active before :func:`set_stream_run_id`."""
+    _current_stream_run_id.reset(token)
+
+
 async def poll_inbox(
     signal_types: list[str] | None = None,
 ) -> list[Signal]:
@@ -196,7 +202,7 @@ async def poll_inbox(
     does not have to return first.
 
     Signals are filtered to the current ``stream_run_id`` to prevent
-    cross-run leakage.
+    cross-run leakage (an unscoped step only sees unscoped signals).
 
     Args:
         signal_types: Optional whitelist.  When provided, only signals
@@ -212,7 +218,7 @@ async def poll_inbox(
     step_run_id = _current_step_run_id.get()
     stream_run_id = _current_stream_run_id.get()
 
-    if not storage or not stream_id or not step_run_id:
+    if storage is None or not stream_id or not step_run_id:
         return []
 
     try:
@@ -224,7 +230,7 @@ async def poll_inbox(
     results: list[Signal] = []
     for row in pending:
         # Filter to current stream run
-        if stream_run_id and row.get("stream_run_id") != stream_run_id:
+        if not same_scope(row.get("stream_run_id"), stream_run_id):
             continue
         # Optional signal type filter
         if signal_types and row.get("signal_type") not in signal_types:
@@ -237,7 +243,7 @@ async def poll_inbox(
                 payload=row.get("payload") or {},
                 sequence=row.get("sequence", 0),
                 source_run_id=row.get("source_run_id"),
-                stream_run_id=row.get("stream_run_id"),
+                stream_run_id=normalize_stream_run_id(row.get("stream_run_id")),
                 metadata=row.get("metadata") or {},
             )
         )

@@ -22,7 +22,7 @@ from cassandra.cluster import Cluster, Session
 from cassandra.query import BatchStatement, SimpleStatement
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -34,6 +34,12 @@ from pyworkflow.storage.schemas import (
     StepExecution,
     StepStatus,
     WorkflowRun,
+)
+
+_SCOPED_SUBSCRIPTIONS_UNSUPPORTED = (
+    "{backend} does not persist stream_run_id on stream subscriptions, so it cannot keep "
+    "stream runs isolated. Only unscoped streams are supported on this backend; use the "
+    "PostgreSQL/Citus backend for stream workflows."
 )
 
 
@@ -2116,6 +2122,10 @@ class CassandraStorageBackend(StorageBackend):
     ) -> int:
         """Publish a signal to a stream."""
         session = self._ensure_connected()
+        # stream_run_id is part of the signals primary key and cannot be NULL;
+        # unscoped signals are stored under a placeholder (read back as unscoped).
+        if not stream_run_id:
+            stream_run_id = UNSCOPED_STREAM_RUN_ID
         now = datetime.now(UTC)
 
         # Get next sequence number (scoped per stream_run_id)
@@ -2192,6 +2202,10 @@ class CassandraStorageBackend(StorageBackend):
         stream_run_id: str | None = None,
     ) -> None:
         """Register a stream step's subscription to signal types."""
+        if stream_run_id is not None:
+            raise NotImplementedError(
+                _SCOPED_SUBSCRIPTIONS_UNSUPPORTED.format(backend=type(self).__name__)
+            )
         session = self._ensure_connected()
         now = datetime.now(UTC)
 
@@ -2211,6 +2225,10 @@ class CassandraStorageBackend(StorageBackend):
         stream_run_id: str | None = None,
     ) -> list[dict]:
         """Get step_run_ids waiting for a specific signal type on a stream."""
+        if stream_run_id is not None:
+            # Subscriptions here are all unscoped (see register_stream_subscription),
+            # so none of them belongs to a stream run.
+            return []
         session = self._ensure_connected()
 
         rows = session.execute(

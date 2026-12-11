@@ -31,6 +31,7 @@ from typing import Any
 from loguru import logger
 
 from pyworkflow.core.exceptions import SuspensionSignal
+from pyworkflow.streams.context import reset_stream_run_id, set_stream_run_id
 from pyworkflow.streams.dispatcher import _ensure_subscriptions_from_registry
 from pyworkflow.streams.registry import get_steps_for_stream
 
@@ -125,6 +126,30 @@ async def _ensure_all_subscriptions(stream_name: str, storage: Any, stream_run_i
             )
 
 
+async def _record_parent_run(stream_name: str, stream_run_id: str, storage: Any) -> None:
+    """Record which @workflow run owns this stream run.
+
+    The dispatcher runs this stream run's steps under that identity. Done
+    before init/body so the very first dispatch already sees it.
+    """
+    try:
+        from pyworkflow.context import get_context, has_context
+
+        if not has_context():
+            return
+        parent_run_id = get_context().run_id
+    except Exception:  # noqa: BLE001
+        return
+    if not parent_run_id:
+        return
+    try:
+        await storage.set_stream_parent_run_id(stream_name, stream_run_id, parent_run_id)
+    except NotImplementedError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[run_stream_workflow] failed to record parent run: {e}")
+
+
 async def run_stream_workflow(
     stream_workflow_func: Any,
     *,
@@ -194,6 +219,10 @@ async def run_stream_workflow(
     # this stream_run_id, to be safe across cold replays.
     if not states:
         await _ensure_all_subscriptions(stream_name, storage, stream_run_id)
+        await _record_parent_run(stream_name, stream_run_id, storage)
+        # init and the body run inside this stream run, so emit() calls
+        # without an explicit target are delivered to this stream run only.
+        scope_token = set_stream_run_id(stream_run_id)
         try:
             if init is not None:
                 await init()
@@ -202,6 +231,8 @@ async def run_stream_workflow(
         except Exception:
             logger.exception(f"[run_stream_workflow] body raised for {stream_name}")
             raise
+        finally:
+            reset_stream_run_id(scope_token)
 
         # Re-check aggregate after body — body may have driven everything
         # to terminal synchronously (e.g. tests, no-op streams).

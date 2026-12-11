@@ -20,6 +20,10 @@ from pyworkflow.storage.schemas import (
     WorkflowRun,
 )
 
+# Value stored in a NOT NULL ``signals.stream_run_id`` column for a signal
+# published without a stream-run scope. It always means "unscoped".
+UNSCOPED_STREAM_RUN_ID = "__none__"
+
 
 class StorageBackend(ABC):
     """
@@ -858,9 +862,13 @@ class StorageBackend(ABC):
             stream_id: Stream identifier
             step_run_id: The stream step's run ID
             signal_types: List of signal types to subscribe to
+            stream_run_id: Stream run the subscription belongs to, or ``None``
+                for an unscoped subscription. Backends must persist it: it
+                is the isolation boundary between stream runs.
 
         Raises:
-            NotImplementedError: If backend doesn't support streams
+            NotImplementedError: If backend doesn't support streams, or (for a
+                non-``None`` ``stream_run_id``) cannot persist the scope.
         """
         raise NotImplementedError("This storage backend does not support streams")
 
@@ -873,12 +881,18 @@ class StorageBackend(ABC):
         """
         Get step_run_ids waiting for a specific signal type on a stream.
 
+        Scope is matched exactly: a ``stream_run_id`` returns only that stream
+        run's subscriptions, and ``None`` returns only unscoped subscriptions
+        (never "all stream runs").
+
         Args:
             stream_id: Stream identifier
             signal_type: Signal type to match
+            stream_run_id: Stream run scope (``None`` = unscoped only)
 
         Returns:
-            List of dicts with step subscription info
+            List of dicts with step subscription info, each including its
+            ``stream_run_id`` (callers drop rows outside the requested scope)
 
         Raises:
             NotImplementedError: If backend doesn't support streams
@@ -899,12 +913,16 @@ class StorageBackend(ABC):
         running, etc.).  Used to avoid creating duplicate subscriptions
         when a step is currently executing.
 
+        Scope is matched exactly, as in :meth:`get_waiting_steps`.
+
         Args:
             stream_id: Stream identifier
             signal_type: Signal type to match
+            stream_run_id: Stream run scope (``None`` = unscoped only)
 
         Returns:
-            List of dicts with step subscription info
+            List of dicts with step subscription info, each including its
+            ``stream_run_id``
         """
         raise NotImplementedError("This storage backend does not support streams")
 
@@ -940,6 +958,31 @@ class StorageBackend(ABC):
         stream_run_id: str,
     ) -> tuple[str, str] | None:
         """Return the (parent_run_id, parent_hook_token) recorded for a stream run."""
+        raise NotImplementedError("This storage backend does not support streams")
+
+    async def set_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+    ) -> None:
+        """Record the @workflow run that owns a stream run.
+
+        Written by ``run_stream_workflow`` before the stream body runs (the
+        hook token for :meth:`set_stream_parent_link` does not exist yet).
+        The dispatcher runs the stream run's steps under this identity.
+        Optional: backends that don't implement it make steps run under
+        their own ``step_run_id``.
+        """
+        raise NotImplementedError("This storage backend does not support streams")
+
+    async def get_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+    ) -> str | None:
+        """Return the @workflow run that owns a stream run, if recorded
+        (by :meth:`set_stream_parent_run_id` or :meth:`set_stream_parent_link`)."""
         raise NotImplementedError("This storage backend does not support streams")
 
     async def update_subscription_status(
@@ -981,10 +1024,13 @@ class StorageBackend(ABC):
 
         Args:
             stream_id: Stream identifier
-            stream_run_id: Optional stream run scope
+            stream_run_id: Stream run scope; matched exactly. ``None`` returns
+                every subscription on the stream across all stream runs
+                (used to enumerate stream runs for an explicit broadcast).
 
         Returns:
-            List of dicts with at least ``step_run_id`` and ``status`` keys.
+            List of dicts with at least ``step_run_id``, ``status`` and
+            ``stream_run_id`` keys.
         """
         raise NotImplementedError("This storage backend does not support streams")
 
@@ -1012,6 +1058,10 @@ class StorageBackend(ABC):
     ) -> list[dict]:
         """
         Get signals that arrived for a step but haven't been acknowledged.
+
+        Returns unacknowledged signals of the step's subscribed types on the
+        whole stream, including other stream runs; every row carries its
+        ``stream_run_id`` and callers must keep only the step's own scope.
 
         Args:
             stream_id: Stream identifier

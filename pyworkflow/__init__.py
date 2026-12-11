@@ -29,7 +29,7 @@ Quick Start:
     >>> run_id = await start(my_workflow, "Alice")
 """
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 
 # Configuration
 from pyworkflow.config import (

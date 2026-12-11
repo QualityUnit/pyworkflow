@@ -222,6 +222,34 @@ async def test_unknown_kwarg_is_rejected(client, start_spy):
     assert start_spy.calls == []
 
 
+async def test_unknown_kwarg_names_are_echoed_bounded(client, start_spy):
+    long_name = "x" * 2048 + "\nsecond line"
+    many = {f"extra_{i}": i for i in range(20)}
+    resp = await _post(
+        client,
+        {"workflow_name": "dash820_noargs", "kwargs": {long_name: 1, **many}},
+    )
+
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert "\n" not in detail
+    assert len(detail) < 600
+    assert "more" in detail
+    assert start_spy.calls == []
+
+
+async def test_uninspectable_workflow_signature_is_server_error(client, start_spy, monkeypatch):
+    original = pyworkflow.get_workflow("dash820_noargs").original_func
+    # A __wrapped__ cycle makes inspect.signature() raise ValueError.
+    monkeypatch.setattr(original, "__wrapped__", original, raising=False)
+
+    resp = await _post(client, {"workflow_name": "dash820_noargs"})
+
+    assert resp.status_code == 500, resp.text
+    assert "dash820_noargs" in resp.json()["detail"]
+    assert start_spy.calls == []
+
+
 async def test_missing_required_kwarg_is_rejected(client, start_spy):
     resp = await _post(client, {"workflow_name": "dash820_greet", "kwargs": {"greeting": "Hi"}})
 

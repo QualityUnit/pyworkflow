@@ -40,8 +40,23 @@ RESERVED_ENGINE_KWARGS: frozenset[str] = frozenset({"_tracing_config", "_workflo
 RESERVED_KWARG_NAMES: frozenset[str] = RESERVED_START_PARAMETERS | RESERVED_ENGINE_KWARGS
 
 
+_MAX_ECHOED_NAMES = 5
+_MAX_ECHOED_NAME_LENGTH = 64
+
+
 class InvalidRunArgumentsError(Exception):
     """The request's workflow arguments do not fit the target workflow."""
+
+
+class WorkflowSignatureError(Exception):
+    """The registered workflow's signature could not be inspected."""
+
+
+def _format_caller_names(names: list[str]) -> str:
+    """Render caller-supplied names for an error message, bounded in size."""
+    shown = ", ".join(repr(name[:_MAX_ECHOED_NAME_LENGTH]) for name in names[:_MAX_ECHOED_NAMES])
+    hidden = len(names) - _MAX_ECHOED_NAMES
+    return f"{shown} and {hidden} more" if hidden > 0 else shown
 
 
 def validate_workflow_kwargs(
@@ -62,6 +77,7 @@ def validate_workflow_kwargs(
 
     Raises:
         InvalidRunArgumentsError: If any argument is reserved, unknown or missing.
+        WorkflowSignatureError: If the workflow's signature cannot be inspected.
     """
     reserved = sorted(RESERVED_KWARG_NAMES.intersection(kwargs))
     if reserved:
@@ -70,7 +86,12 @@ def validate_workflow_kwargs(
             f"in kwargs: {', '.join(reserved)}"
         )
 
-    signature = inspect.signature(workflow_meta.original_func)
+    try:
+        signature = inspect.signature(workflow_meta.original_func)
+    except (TypeError, ValueError) as e:
+        raise WorkflowSignatureError(
+            f"Cannot inspect the arguments of workflow '{workflow_meta.name}'"
+        ) from e
     params = signature.parameters.values()
     accepts_any_keyword = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
     by_keyword = {
@@ -83,7 +104,7 @@ def validate_workflow_kwargs(
     if not accepts_any_keyword:
         unknown = sorted(set(kwargs) - by_keyword)
         if unknown:
-            problems.append(f"unexpected argument(s): {', '.join(unknown)}")
+            problems.append(f"unexpected argument(s): {_format_caller_names(unknown)}")
     # A required positional-only parameter can never be supplied by name, so it
     # always counts as missing.
     missing = [

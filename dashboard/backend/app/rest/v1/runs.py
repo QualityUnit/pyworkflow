@@ -8,7 +8,7 @@ from app.controllers.run_controller import RunController
 from app.dependencies import get_storage
 from app.schemas.event import EventListResponse
 from app.schemas.run import RunDetailResponse, RunListResponse, StartRunRequest, StartRunResponse
-from app.services.run_service import InvalidRunArgumentsError
+from app.services.run_service import InvalidRunArgumentsError, WorkflowSignatureError
 from pyworkflow.storage.base import StorageBackend
 
 router = APIRouter()
@@ -74,14 +74,16 @@ async def start_run(
 
     Raises:
         HTTPException: 404 if workflow not found, 422 if the kwargs do not fit the
-            workflow's signature or use names reserved by the engine, 400 for other
-            errors.
+            workflow's signature or use names reserved by the engine, 500 if the
+            workflow's signature cannot be inspected, 400 for other errors.
     """
     controller = RunController(storage)
     try:
         return await controller.start_run(request)
     except InvalidRunArgumentsError as e:
         raise HTTPException(status_code=422, detail=str(e))
+    except WorkflowSignatureError as e:
+        raise HTTPException(status_code=500, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:

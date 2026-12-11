@@ -1,5 +1,6 @@
 """Workflow run endpoints."""
 
+import traceback
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -90,10 +91,13 @@ async def start_run(
         raise HTTPException(status_code=422, detail=str(e))
     except WorkflowSignatureError as e:
         raise HTTPException(status_code=500, detail=str(e))
-    except Exception:
+    except Exception as exc:
         # Exception text can carry storage, broker or configuration details: keep it in
-        # the server log and send the client a generic message.
-        logger.exception(f"Failed to start a run of workflow '{request.workflow_name}'")
+        # the server log and send the client a generic message. Log a plain traceback
+        # rather than logger.exception(): loguru's default handler prints the values of
+        # local variables in every frame, which include request headers.
+        details = "".join(traceback.format_exception(exc))
+        logger.error("Failed to start a run of workflow {!r}:\n{}", request.workflow_name, details)
         raise HTTPException(
             status_code=400,
             detail="Failed to start the workflow run. See the dashboard server logs for details.",

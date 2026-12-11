@@ -240,6 +240,39 @@ async def test_start_run_failure_returns_generic_error(client, monkeypatch):
     assert "db-internal" not in response.text
 
 
+async def test_start_run_failure_is_logged_without_variable_values(client, monkeypatch):
+    """The failure is logged with a plain traceback and never with frame variables.
+
+    loguru renders the local variables of every frame for records that carry an
+    exception (its default handler has diagnose=True), and those include the request's
+    Authorization header.
+    """
+    from loguru import logger
+
+    _register_test_workflow()
+
+    async def failing_start(*args, **kwargs):  # noqa: ARG001
+        raise RuntimeError("storage unavailable")
+
+    monkeypatch.setattr(pyworkflow, "start", failing_start)
+    records: list[Any] = []
+    sink_id = logger.add(records.append, level="DEBUG", backtrace=True, diagnose=True)
+    try:
+        response = await client.post(
+            "/api/v1/runs", json={"workflow_name": WORKFLOW_NAME, "kwargs": {}}, headers=AUTH
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert response.status_code == 400
+    failures = [m for m in records if "Failed to start a run" in m.record["message"]]
+    assert len(failures) == 1
+    message = failures[0]
+    assert message.record["exception"] is None
+    assert "RuntimeError: storage unavailable" in message.record["message"]
+    assert TOKEN not in str(message)
+
+
 async def test_start_run_unknown_workflow_is_404(client, started_runs):
     response = await client.post(
         "/api/v1/runs", json={"workflow_name": "no_such_workflow", "kwargs": {}}, headers=AUTH

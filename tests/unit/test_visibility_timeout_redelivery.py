@@ -19,9 +19,11 @@ The Redis used for leases is the in-memory fake from test_execution_lease.
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from celery.exceptions import Ignore
 
 from pyworkflow import step, workflow
 from pyworkflow.celery import tasks as celery_tasks
@@ -58,7 +60,11 @@ def env(monkeypatch, fake_lock_backend):
         monkeypatch.setattr(task, "_singleton_backend", backend)
 
     republished: list[dict[str, Any]] = []
-    monkeypatch.setattr("celery.Task.apply_async", lambda _task, **kw: republished.append(kw))
+
+    def capture(_task, args=None, kwargs=None, **options):
+        republished.append({"args": args, "kwargs": kwargs, **options})
+
+    monkeypatch.setattr("celery.Task.apply_async", capture)
     scheduled: list[dict[str, Any]] = []
     monkeypatch.setattr(
         celery_tasks.resume_workflow_task,
@@ -129,11 +135,12 @@ def test_redelivered_resume_leaves_a_run_held_by_a_live_worker_alone(env):
     assert holder.try_acquire()  # a live worker is executing the run
 
     try:
-        result = _deliver(celery_tasks.resume_workflow_task, "run_live", redelivered=True)
+        # Re-published as a recheck; Ignore acks it without storing a result.
+        with pytest.raises(Ignore):
+            _deliver(celery_tasks.resume_workflow_task, "run_live", redelivered=True)
     finally:
         holder.release()
 
-    assert result is None
     assert executions == []
     run = _run(env.storage.get_run("run_live"))
     assert run.status == RunStatus.RUNNING
@@ -241,9 +248,9 @@ def test_resume_before_its_due_time_rearms_itself(env):
     _create_run(env.storage, "run_early", "vt_early", RunStatus.SUSPENDED)
     due = time.time() + 7200
 
-    result = _deliver(celery_tasks.resume_workflow_task, "run_early", **{NOT_BEFORE_HEADER: due})
+    with pytest.raises(Ignore):
+        _deliver(celery_tasks.resume_workflow_task, "run_early", **{NOT_BEFORE_HEADER: due})
 
-    assert result is None
     assert executions == []
     assert _run(env.storage.get_run("run_early")).status == RunStatus.SUSPENDED
     assert len(env.republished) == 1
@@ -286,14 +293,15 @@ def test_redelivered_start_leaves_a_run_held_by_a_live_worker_alone(env):
     assert holder.try_acquire()
 
     try:
-        _deliver(
-            celery_tasks.start_workflow_task,
-            "vt_start",
-            serialize_args(),
-            serialize_kwargs(),
-            "run_start",
-            redelivered=True,
-        )
+        with pytest.raises(Ignore):
+            _deliver(
+                celery_tasks.start_workflow_task,
+                "vt_start",
+                serialize_args(),
+                serialize_kwargs(),
+                "run_start",
+                redelivered=True,
+            )
     finally:
         holder.release()
 
@@ -310,18 +318,19 @@ def test_redelivered_child_start_leaves_a_run_held_by_a_live_worker_alone(env):
     assert holder.try_acquire()
 
     try:
-        _deliver(
-            celery_tasks.start_child_workflow_task,
-            "vt_child",
-            serialize_args(),
-            serialize_kwargs(),
-            "run_child",
-            None,
-            "run_parent",
-            "child_1",
-            True,
-            redelivered=True,
-        )
+        with pytest.raises(Ignore):
+            _deliver(
+                celery_tasks.start_child_workflow_task,
+                "vt_child",
+                serialize_args(),
+                serialize_kwargs(),
+                "run_child",
+                None,
+                "run_parent",
+                "child_1",
+                True,
+                redelivered=True,
+            )
     finally:
         holder.release()
 
@@ -350,12 +359,10 @@ def test_redelivered_step_does_not_run_while_its_holder_is_alive(env):
     assert holder.try_acquire()
 
     try:
-        assert (
+        with pytest.raises(Ignore):
             _deliver(
                 celery_tasks.execute_step_task, *_step_args("run_step", "s1"), redelivered=True
             )
-            is None
-        )
     finally:
         holder.release()
 
@@ -429,6 +436,8 @@ def test_long_retry_countdown_is_split_into_hops(monkeypatch):
 
     class FakeTask:
         app = celery_tasks.execute_step_task.app
+        # The delivery being retried was itself a hop of an earlier long retry.
+        request = SimpleNamespace(headers={NOT_BEFORE_HEADER: 1.0, "x-trace": "abc"})
 
         def retry(self, **kw):
             calls.append(kw)
@@ -442,5 +451,123 @@ def test_long_retry_countdown_is_split_into_hops(monkeypatch):
 
     assert calls[0]["countdown"] == 1800
     assert calls[0]["headers"][NOT_BEFORE_HEADER] == pytest.approx(time.time() + 7200, abs=10)
+    assert calls[0]["headers"]["x-trace"] == "abc"
     assert calls[0]["exc"] is exc
-    assert calls[1] == {"countdown": 30, "exc": exc}
+    # A short retry does not inherit the earlier not_before time.
+    assert calls[1] == {"countdown": 30, "exc": exc, "headers": {"x-trace": "abc"}}
+
+
+# --- review/E2E round 1 -------------------------------------------------------
+
+
+def test_redelivered_start_is_kept_while_the_holder_has_not_created_the_run(env):
+    """
+    The holder took the lease but died before creating the run: dropping the
+    redelivered copy would lose the only message that can still start it.
+    """
+    executions: list[str] = []
+    _make_workflow("vt_precreate", executions)
+    holder = Lease(env.client, run_lease_key("run_pre"))
+    assert holder.try_acquire()  # alive, has not created the run yet
+    args = ("vt_precreate", serialize_args(), serialize_kwargs(), "run_pre")
+
+    try:
+        with pytest.raises(Ignore):
+            _deliver(celery_tasks.start_workflow_task, *args, task_id="s1", redelivered=True)
+    finally:
+        holder._stop.set()  # the holder dies: no more heartbeats, its lease expires
+
+    assert len(env.republished) == 1
+    recheck = env.republished[0]
+    assert recheck["task_id"] == "s1"
+    assert recheck["headers"][RECHECK_HEADER] is True
+
+    time.sleep(3.2)
+    result = _deliver(
+        celery_tasks.start_workflow_task, *args, task_id="s1", **{RECHECK_HEADER: True}
+    )
+
+    assert result == "run_pre"
+    assert executions == ["charge"]
+    assert _run(env.storage.get_run("run_pre")).status == RunStatus.COMPLETED
+
+
+def test_cancelled_run_stops_re_arming_its_resume(env):
+    _make_workflow("vt_cancelled", [])
+    _create_run(env.storage, "run_cxl", "vt_cancelled", RunStatus.CANCELLED)
+    due = time.time() + 5000
+
+    result = _deliver(celery_tasks.resume_workflow_task, "run_cxl", **{NOT_BEFORE_HEADER: due})
+
+    assert result is None
+    assert env.republished == []
+
+
+def test_completed_step_stops_re_arming_its_retry(env):
+    @step(name="vt_dispatched_done")
+    async def dispatched() -> str:
+        return "done"
+
+    _create_run(env.storage, "run_sd", "vt_any", RunStatus.SUSPENDED)
+    from pyworkflow.engine.events import create_step_completed_event
+
+    _run(
+        env.storage.record_event(
+            create_step_completed_event("run_sd", "s9", '"done"', step_name="vt_dispatched_done")
+        )
+    )
+    due = time.time() + 5000
+    args = ("vt_dispatched_done", serialize_args(), serialize_kwargs(), "run_sd", "s9")
+
+    assert _deliver(celery_tasks.execute_step_task, *args, **{NOT_BEFORE_HEADER: due}) is None
+    assert env.republished == []
+
+
+def test_rearmed_delivery_keeps_its_queue_and_options(env):
+    _make_workflow("vt_route", [])
+    _create_run(env.storage, "run_route", "vt_route", RunStatus.SUSPENDED)
+    due = time.time() + 5000
+    task = celery_tasks.resume_workflow_task
+    task.push_request(
+        id="m-route",
+        retries=0,
+        args=["run_route"],
+        kwargs={},
+        delivery_info={"exchange": "", "routing_key": "tenant-a", "priority": 7},
+        **{NOT_BEFORE_HEADER: due},
+    )
+    try:
+        with pytest.raises(Ignore):
+            task.run("run_route")
+    finally:
+        task.pop_request()
+
+    (sent,) = env.republished
+    assert sent["queue"] == "tenant-a"
+    assert sent["priority"] == 7
+    assert sent["task_id"] == "m-route"
+    assert list(sent["args"]) == ["run_route"]
+    assert sent["headers"][NOT_BEFORE_HEADER] == due
+    assert "redelivered" not in sent
+
+
+def test_delivery_that_lost_its_lease_does_not_mark_the_message_done(env):
+    executions: list[str] = []
+    _make_workflow("vt_lost", executions)
+    _create_run(env.storage, "run_lost", "vt_lost", RunStatus.SUSPENDED)
+    key = run_lease_key("run_lost")
+
+    # Another delivery takes the run over while this one is still executing.
+    original = celery_tasks._resume_workflow_on_worker
+
+    async def taken_over(*a, **kw):
+        env.backend.redis._data.pop(key, None)
+        env.backend.redis.set(key, "someone-else", px=60_000)
+        return await original(*a, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(celery_tasks, "_resume_workflow_on_worker", taken_over)
+        _deliver(celery_tasks.resume_workflow_task, "run_lost", task_id="m-lost")
+
+    assert executions == ["charge"]
+    assert not env.client.is_marked(f"{DONE_KEY_PREFIX}m-lost:0")

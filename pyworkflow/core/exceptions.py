@@ -5,7 +5,8 @@ PyWorkflow distinguishes between fatal errors (don't retry) and retriable errors
 (automatic retry with configurable delay).
 """
 
-from datetime import datetime, timedelta
+import math
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 
@@ -126,8 +127,11 @@ class RetryableError(WorkflowError):
         if self.retry_after is None:
             return None
 
-        if isinstance(self.retry_after, int):
-            return self.retry_after
+        if isinstance(self.retry_after, bool):
+            return None
+
+        if isinstance(self.retry_after, (int, float)):
+            return math.ceil(self.retry_after)
 
         if isinstance(self.retry_after, str):
             return self._parse_duration_string(self.retry_after)
@@ -136,8 +140,13 @@ class RetryableError(WorkflowError):
             return int(self.retry_after.total_seconds())
 
         if isinstance(self.retry_after, datetime):
-            delta = self.retry_after - datetime.utcnow()
-            return max(0, int(delta.total_seconds()))
+            # Naive datetimes are UTC; aware ones are compared in their own zone.
+            if self.retry_after.tzinfo is None:
+                now = datetime.now(UTC).replace(tzinfo=None)
+            else:
+                now = datetime.now(self.retry_after.tzinfo)
+            delta = self.retry_after - now
+            return max(0, math.ceil(delta.total_seconds()))
 
         return None
 

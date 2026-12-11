@@ -195,23 +195,49 @@ def test_not_before_reads_the_header():
 
 
 def test_defer_republishes_the_same_message(monkeypatch):
-    monkeypatch.delenv("PYWORKFLOW_MAX_COUNTDOWN", raising=False)
-    monkeypatch.setattr("celery.current_app", _app(3600))
-    sent: dict[str, Any] = {}
-    monkeypatch.setattr(
-        "celery.Task.apply_async", lambda _task, **kw: sent.update(kw), raising=True
-    )
-    task = _task(task_id="t9", retries=2, **{NOT_BEFORE_HEADER: time.time() + 5000})
-    task.app = _app(3600)
+    from celery import Celery
 
-    lease_mod.defer(task, 5000, recheck=True)
+    monkeypatch.delenv("PYWORKFLOW_MAX_COUNTDOWN", raising=False)
+    app = Celery("defer-test", set_as_current=False)
+    app.conf.broker_transport_options = {"visibility_timeout": 3600}
+    monkeypatch.setattr("celery.current_app", app)
+
+    @app.task(bind=True, name="defer_test.task")
+    def task(self, *args, **kwargs):
+        return None
+
+    sent: dict[str, Any] = {}
+
+    def capture(_task, args=None, kwargs=None, **options):
+        sent.update(args=args, kwargs=kwargs, **options)
+
+    monkeypatch.setattr("celery.Task.apply_async", capture, raising=True)
+    due = time.time() + 5000
+    task.push_request(
+        id="t9",
+        retries=2,
+        args=["a"],
+        kwargs={"k": 1},
+        delivery_info={"exchange": "", "routing_key": "tenant-a", "priority": 3},
+        headers={"x-trace": "abc"},
+        **{NOT_BEFORE_HEADER: due},
+    )
+    try:
+        lease_mod.defer(task, 5000, recheck=True)
+    finally:
+        task.pop_request()
 
     assert sent["task_id"] == "t9"
     assert sent["retries"] == 2
-    assert sent["args"] == ["a"] and sent["kwargs"] == {"k": 1}
+    assert list(sent["args"]) == ["a"] and sent["kwargs"] == {"k": 1}
     assert sent["countdown"] == 1800
-    assert sent["headers"][RECHECK_HEADER] is True
-    assert sent["headers"][NOT_BEFORE_HEADER] == task.request.pyworkflow_not_before
+    assert sent["queue"] == "tenant-a"
+    assert sent["priority"] == 3
+    assert sent["headers"] == {
+        "x-trace": "abc",
+        RECHECK_HEADER: True,
+        NOT_BEFORE_HEADER: due,
+    }
 
 
 def test_done_marker_ttl_follows_the_visibility_timeout(monkeypatch):
@@ -237,6 +263,49 @@ def test_create_celery_app_rejects_a_bad_visibility_timeout(keep_current_app):
         create_celery_app(broker_transport_options={"visibility_timeout": 0})
     with pytest.raises(ValueError, match="number of seconds"):
         create_celery_app(broker_transport_options={"visibility_timeout": "1h"})
+    for bad in (float("inf"), float("nan"), -5):
+        with pytest.raises(ValueError, match="positive"):
+            create_celery_app(broker_transport_options={"visibility_timeout": bad})
+
+
+def test_create_celery_app_converts_a_numeric_string_visibility_timeout(keep_current_app):
+    from pyworkflow.celery.app import create_celery_app
+
+    app = create_celery_app(broker_transport_options={"visibility_timeout": "7200"})
+    assert app.conf.broker_transport_options["visibility_timeout"] == 7200.0
+
+
+def test_non_finite_env_settings_are_ignored(monkeypatch):
+    monkeypatch.setattr("celery.current_app", _app(3600))
+    monkeypatch.setenv("PYWORKFLOW_LEASE_TTL", "inf")
+    assert lease_mod.lease_ttl() == lease_mod.DEFAULT_LEASE_TTL
+    monkeypatch.setenv("PYWORKFLOW_LEASE_TTL", "nan")
+    assert lease_mod.lease_ttl() == lease_mod.DEFAULT_LEASE_TTL
+    monkeypatch.setenv("PYWORKFLOW_MAX_COUNTDOWN", "inf")
+    assert max_countdown() == 1800
+
+
+def test_marker_is_only_written_while_the_lease_is_held(fake_lock_backend):
+    backend = fake_lock_backend()
+    task = _task(backend, task_id="m1")
+    guard = DeliveryGuard(task)
+    lease = guard.acquire("pyworkflow:lease:run:r1", lambda: False)
+    assert lease.acquired
+    try:
+        # The lease expired and another delivery took the run over.
+        backend.redis._data.pop("pyworkflow:lease:run:r1")
+        backend.redis.set("pyworkflow:lease:run:r1", "other", px=60_000)
+        guard.mark_done(lease)
+        assert not guard.already_done()
+    finally:
+        lease.release()
+
+    lease = DeliveryGuard(task).acquire("pyworkflow:lease:run:r2", lambda: False)
+    try:
+        guard.mark_done(lease)
+    finally:
+        lease.release()
+    assert guard.already_done()
 
 
 def test_create_celery_app_warns_on_a_visibility_timeout_shorter_than_leases(keep_current_app):
@@ -253,3 +322,28 @@ def test_create_celery_app_warns_on_a_visibility_timeout_shorter_than_leases(kee
     finally:
         logger.remove(sink)
     assert any("visibility_timeout is short" in m for m in messages)
+
+
+# --- retry_after normalisation -------------------------------------------------
+
+
+def test_retry_after_is_normalised_to_seconds():
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from pyworkflow.core.exceptions import RetryableError
+
+    def delay(value: Any) -> int | None:
+        return RetryableError("x", retry_after=value).get_retry_delay_seconds()
+
+    assert delay(None) is None
+    assert delay(30) == 30
+    assert delay(1.5) == 2
+    assert delay("2m") == 120
+    assert delay(timedelta(seconds=45)) == 45
+    naive = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=60)
+    assert 59 <= delay(naive) <= 60
+    aware = datetime.now(UTC) + timedelta(seconds=60)
+    assert 59 <= delay(aware) <= 60
+    other_zone = datetime.now(timezone(timedelta(hours=5))) + timedelta(seconds=60)
+    assert 59 <= delay(other_zone) <= 60
+    assert delay(datetime.now(UTC) - timedelta(seconds=60)) == 0

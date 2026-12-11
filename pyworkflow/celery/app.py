@@ -12,6 +12,7 @@ warnings in Celery logs. This is a known compatibility issue between Python 3.13
 garbage collector and Celery's saferepr module. It does not affect functionality.
 """
 
+import math
 import os
 from datetime import timedelta
 from typing import Any
@@ -254,7 +255,7 @@ def discover_workflows(modules: list[str] | None = None) -> None:
             print(f"✗ Failed to import {module_path}: {e}")
 
 
-def _check_visibility_timeout(visibility_timeout: Any) -> None:
+def _check_visibility_timeout(visibility_timeout: Any) -> float | None:
     """
     Validate the broker ``visibility_timeout`` against the execution lease (#821).
 
@@ -262,17 +263,22 @@ def _check_visibility_timeout(visibility_timeout: Any) -> None:
     redelivered copy of a running task waits up to one lease TTL for the holder
     before re-checking, so a timeout below a few lease TTLs makes copies of
     every long task pile up. Countdowns are split to fit any timeout.
+
+    Returns the timeout in seconds (a numeric string is converted, since the
+    transport does arithmetic with it), or None when it is not set.
     """
     if visibility_timeout is None:
-        return
+        return None
     try:
+        if isinstance(visibility_timeout, bool):
+            raise TypeError
         vt = float(visibility_timeout)
     except (TypeError, ValueError):
         raise ValueError(
             f"broker visibility_timeout must be a number of seconds, got {visibility_timeout!r}"
         ) from None
-    if vt <= 0:
-        raise ValueError(f"broker visibility_timeout must be positive, got {vt}")
+    if not math.isfinite(vt) or vt <= 0:
+        raise ValueError(f"broker visibility_timeout must be a positive number, got {vt}")
 
     from pyworkflow.celery.lease import lease_ttl
 
@@ -286,6 +292,7 @@ def _check_visibility_timeout(visibility_timeout: Any) -> None:
             visibility_timeout=vt,
             lease_ttl=lease_ttl(),
         )
+    return vt
 
 
 def create_celery_app(
@@ -407,7 +414,9 @@ def create_celery_app(
             **(broker_transport_options or {}),
         }
 
-    _check_visibility_timeout(final_broker_opts.get("visibility_timeout"))
+    vt = _check_visibility_timeout(final_broker_opts.get("visibility_timeout"))
+    if isinstance(final_broker_opts.get("visibility_timeout"), str):
+        final_broker_opts["visibility_timeout"] = vt
 
     # Build transport options for result backend
     if is_sentinel_backend:

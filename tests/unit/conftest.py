@@ -75,12 +75,16 @@ class FakeRedis:
         with self._lock:
             return int(self._live(key) is not None)
 
-    def eval(self, script, numkeys, key, token, *args):
+    def eval(self, script, numkeys, *keys_and_args):
+        keys, args = keys_and_args[:numkeys], keys_and_args[numkeys:]
+        key, token = keys[0], args[0]
         with self._lock:
             if self._live(key) != token:
                 return 0
             if "pexpire" in script:
-                self._data[key] = (token, time.monotonic() + int(args[0]) / 1000)
+                self._data[key] = (token, time.monotonic() + int(args[1]) / 1000)
+            elif "'set'" in script:
+                self._data[keys[1]] = ("1", time.monotonic() + int(args[1]))
             else:
                 del self._data[key]
             return 1

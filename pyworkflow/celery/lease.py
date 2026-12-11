@@ -56,6 +56,7 @@ Settings:
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import threading
@@ -94,6 +95,11 @@ _RELEASE_SCRIPT = (
     "if redis.call('get', KEYS[1]) == ARGV[1] then "
     "return redis.call('del', KEYS[1]) else return 0 end"
 )
+# Mark a message processed only while still holding the lease (KEYS[1]).
+_MARK_SCRIPT = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "redis.call('set', KEYS[2], '1', 'EX', ARGV[2]) return 1 else return 0 end"
+)
 
 
 def lease_ttl() -> float:
@@ -102,6 +108,8 @@ def lease_ttl() -> float:
     try:
         ttl = float(raw) if raw else DEFAULT_LEASE_TTL
     except ValueError:
+        ttl = math.nan
+    if not math.isfinite(ttl):
         logger.warning("Invalid PYWORKFLOW_LEASE_TTL, using the default", value=raw)
         ttl = DEFAULT_LEASE_TTL
     return max(ttl, MIN_LEASE_TTL)
@@ -121,9 +129,10 @@ def max_countdown(*apps: Any) -> float | None:
         try:
             value = float(raw)
         except ValueError:
-            logger.warning("Invalid PYWORKFLOW_MAX_COUNTDOWN, ignoring it", value=raw)
-        else:
+            value = math.nan
+        if math.isfinite(value):
             return value if value > 0 else None
+        logger.warning("Invalid PYWORKFLOW_MAX_COUNTDOWN, ignoring it", value=raw)
 
     vt = visibility_timeout(*apps)
     if vt is None:
@@ -139,11 +148,11 @@ def visibility_timeout(*apps: Any) -> float | None:
     for app in (*apps, current_app):
         try:
             opts = app.conf.broker_transport_options or {}
-            vt = opts.get("visibility_timeout")
+            vt = float(opts.get("visibility_timeout") or 0)
         except Exception:
             continue
-        if vt:
-            timeouts.append(float(vt))
+        if vt > 0 and math.isfinite(vt):
+            timeouts.append(vt)
     return min(timeouts) if timeouts else None
 
 
@@ -196,35 +205,49 @@ def _header(request: Any, name: str) -> Any:
     return value
 
 
+def forward_headers(request: Any, ours: dict[str, Any]) -> dict[str, Any]:
+    """
+    The headers for a re-published copy of the current delivery.
+
+    Keeps the delivery's own headers, replaces pyworkflow's with ``ours`` and
+    leaves out the ones whose value is None.
+    """
+    headers = {
+        k: v
+        for k, v in dict(getattr(request, "headers", None) or {}).items()
+        if k not in (NOT_BEFORE_HEADER, RECHECK_HEADER)
+    }
+    headers.update({k: v for k, v in ours.items() if v is not None})
+    return headers
+
+
 def defer(task: Task, delay: float, *, recheck: bool = False) -> None:
     """
-    Re-publish the current delivery to run again later, then let it ack.
+    Re-publish the current delivery to run again later.
 
-    The copy keeps the task id and retry count, so it is the same message as far
-    as the done markers are concerned. It bypasses the singleton lock (which the
-    current delivery may hold) and is capped like any other countdown.
+    The caller then ends the delivery with ``celery.exceptions.Ignore``, so it
+    is acked without storing a result. The copy keeps the task id, retry count,
+    queue/routing and execution options (like ``Task.retry``), so it is the same
+    message as far as the done markers are concerned. It bypasses the singleton
+    lock (which the current delivery holds) and is capped like any other
+    countdown.
     """
     from celery import Task as CeleryTask
 
     request = task.request
-    headers: dict[str, Any] = {}
-    nb = not_before(request)
-    if nb is not None:
-        headers[NOT_BEFORE_HEADER] = nb
-    if recheck or is_recheck(request):
-        headers[RECHECK_HEADER] = True
     countdown, later = cap_countdown(delay, task.app)
-    if later is not None and NOT_BEFORE_HEADER not in headers:
-        headers[NOT_BEFORE_HEADER] = later
-    CeleryTask.apply_async(
-        task,
-        args=request.args,
-        kwargs=request.kwargs,
-        task_id=request.id,
-        retries=request.retries or 0,
-        countdown=countdown,
-        headers=headers,
+    nb = not_before(request)
+    headers = forward_headers(
+        request,
+        {
+            NOT_BEFORE_HEADER: nb if nb is not None else later,
+            RECHECK_HEADER: True if recheck or is_recheck(request) else None,
+        },
     )
+    sig = task.signature_from_request(request, countdown=countdown, headers=headers)
+    options = dict(sig.options)
+    options.pop("redelivered", None)
+    CeleryTask.apply_async(task, sig.args, sig.kwargs, **options)
 
 
 class LeaseClient:
@@ -258,6 +281,11 @@ class LeaseClient:
 
     def mark(self, key: str, ttl: int) -> None:
         self._run(lambda: self._backend.redis.set(key, "1", ex=ttl))
+
+    def mark_if_held(self, key: str, ttl: int, lease_key: str, token: str) -> bool:
+        return bool(
+            self._run(lambda: self._backend.redis.eval(_MARK_SCRIPT, 2, lease_key, key, token, ttl))
+        )
 
     def is_marked(self, key: str) -> bool:
         return bool(self._run(lambda: self._backend.redis.exists(key)))
@@ -370,11 +398,27 @@ class DeliveryGuard:
             logger.warning("Done-marker check failed", key=self.message_key, error=str(e))
             return False
 
-    def mark_done(self) -> None:
+    def mark_done(self, lease: Lease | None = None) -> None:
+        """
+        Record that this message was processed.
+
+        With a held ``lease`` the marker is only written while the lease is
+        still ours: a delivery that lost its lease (and may have been taken
+        over) must not tell later copies that the work is done.
+        """
         if self.client is None or not self.task.request.id:
             return
+        ttl = done_marker_ttl(getattr(self.task, "app", None))
         try:
-            self.client.mark(self.message_key, done_marker_ttl(getattr(self.task, "app", None)))
+            if lease is not None and lease.client is not None:
+                if not self.client.mark_if_held(self.message_key, ttl, lease.key, lease.token):
+                    logger.warning(
+                        "Lost the execution lease before finishing; not marking the "
+                        "message processed",
+                        key=self.message_key,
+                    )
+            else:
+                self.client.mark(self.message_key, ttl)
         except Exception as e:
             logger.warning("Done-marker write failed", key=self.message_key, error=str(e))
 

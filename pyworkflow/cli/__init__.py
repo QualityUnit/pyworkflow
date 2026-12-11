@@ -125,7 +125,15 @@ def _export_yaml_celery_urls() -> None:
     """
     from pyworkflow.discovery import _load_yaml_config
 
-    yaml_config = _load_yaml_config()
+    try:
+        yaml_config = _load_yaml_config()
+    except Exception as e:
+        # A broken config file must not break the CLI itself (e.g. --help);
+        # commands that need the config report the problem when they load it.
+        from loguru import logger
+
+        logger.debug(f"Not exporting Celery URLs from the YAML config: {e}")
+        return
     celery_config = yaml_config.get("celery") if isinstance(yaml_config, dict) else None
     if not isinstance(celery_config, dict):
         return
@@ -134,7 +142,7 @@ def _export_yaml_celery_urls() -> None:
         ("result_backend", "PYWORKFLOW_CELERY_RESULT_BACKEND"),
     ):
         value = celery_config.get(key)
-        if isinstance(value, str) and value and not os.environ.get(env_var):
+        if isinstance(value, str) and value and "\0" not in value and not os.environ.get(env_var):
             os.environ[env_var] = value
 
 

@@ -317,11 +317,8 @@ def _run_quickstart(
             print_info("")
             start_docker = confirm("Start Docker services (Redis + Dashboard)?", default=True)
 
-    # 6. Create project structure
-    print_info("\nCreating project structure...")
-    _create_project_files(cwd, template)
-
-    # 7. Generate config
+    # 6. Generate config (credentials first, so a declined .env change leaves
+    # the project untouched)
     storage_path = (
         "pyworkflow_data/pyworkflow.db" if storage_type == "sqlite" else "pyworkflow_data"
     )
@@ -348,6 +345,10 @@ def _run_quickstart(
         broker_url = local_redis_url(redis_password, 0)
         result_backend = local_redis_url(redis_password, 1)
         print_success(f"  Credentials: {ENV_FILE_NAME} (mode 0600)")
+
+    # 7. Create project structure
+    print_info("\nCreating project structure...")
+    _create_project_files(cwd, template)
 
     yaml_content = generate_yaml_config(
         module="workflows",

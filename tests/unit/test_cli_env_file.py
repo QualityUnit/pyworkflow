@@ -108,3 +108,44 @@ def test_refuses_symlink(tmp_path):
     with pytest.raises(EnvFileError):
         ensure_env_secrets(link, ["A_PASSWORD"])
     assert target.read_text() == ""
+
+
+def test_existing_world_readable_file_is_made_private(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text("A_PASSWORD=abc\n")
+    path.chmod(0o644)
+
+    assert ensure_env_secrets(path, ["A_PASSWORD"]) == {"A_PASSWORD": "abc"}
+    assert _mode(path) == 0o600
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("﻿A_PASSWORD=abc\n", "abc"),
+        ("A_PASSWORD=abc # comment\n", "abc"),
+        ("A_PASSWORD='abc'\n", "abc"),
+        ('A_PASSWORD="abc"\n', "abc"),
+        ("export A_PASSWORD=abc\n", "abc"),
+    ],
+)
+def test_reads_values_like_docker_compose(tmp_path, text, expected):
+    path = tmp_path / ".env"
+    path.write_text(text, encoding="utf-8")
+    assert read_env_file(path)["A_PASSWORD"] == expected
+
+
+@pytest.mark.parametrize("value", ["has space", "dollar$sign", "quote'", "at@sign", "hash#"])
+def test_refuses_unsafe_provided_value(tmp_path, value):
+    path = tmp_path / ".env"
+    with pytest.raises(EnvFileError):
+        ensure_env_secrets(path, ["A_PASSWORD"], provided={"A_PASSWORD": value})
+    assert not path.exists()
+
+
+def test_validate_secret_input():
+    from pyworkflow.cli.utils.env_file import validate_secret_input
+
+    assert validate_secret_input("") is True
+    assert validate_secret_input("Good-pass_1.~") is True
+    assert validate_secret_input("bad pass") is not True

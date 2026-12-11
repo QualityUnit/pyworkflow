@@ -5,6 +5,7 @@ This module provides functions for generating and managing pyworkflow.config.yam
 configuration files.
 """
 
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -180,15 +181,26 @@ def write_yaml_config(
     """
     path = Path.cwd() / "pyworkflow.config.yaml" if path is None else Path(path)
 
-    # Backup existing config if requested
+    # The config can hold broker and database credentials, so both the file
+    # and its backup are written with mode 0600.
     if backup and path.exists():
         backup_path = path.with_suffix(".yaml.backup")
-        backup_path.write_text(path.read_text())
+        _write_private(backup_path, path.read_text())
 
-    # Write new config
-    path.write_text(config_content)
+    _write_private(path, config_content)
 
     return path
+
+
+def _write_private(path: Path, content: str) -> None:
+    """Write ``content`` to ``path`` and restrict it to the owner (mode 0600)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        if hasattr(os, "fchmod"):
+            os.fchmod(f.fileno(), 0o600)
+        f.write(content)
+    if not hasattr(os, "fchmod"):
+        os.chmod(path, 0o600)
 
 
 def load_yaml_config(path: Path | None = None) -> dict[str, Any]:
@@ -262,7 +274,14 @@ def find_yaml_config(start_path: Path | None = None) -> Path | None:
 
 
 def mask_url_password(url: str) -> str:
-    """Replace the password in a URL with ``***`` for display."""
+    """
+    Replace the password in a URL with ``***`` for display.
+
+    Handles ``;``-separated URL lists (Sentinel brokers). A URL that cannot be
+    parsed but contains credentials is hidden entirely.
+    """
+    if ";" in url:
+        return ";".join(mask_url_password(part) for part in url.split(";"))
     try:
         parts = urlsplit(url)
         if parts.password is None:
@@ -271,7 +290,20 @@ def mask_url_password(url: str) -> str:
         userinfo = f"{parts.username or ''}:***"
         return urlunsplit(parts._replace(netloc=f"{userinfo}@{netloc}"))
     except ValueError:
-        return url
+        return "***" if "@" in url else url
+
+
+def redact_config(value: Any, key: str = "") -> Any:
+    """Return a copy of a config structure with passwords and URL credentials masked."""
+    if isinstance(value, dict):
+        return {k: redact_config(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_config(item, key) for item in value]
+    if "password" in key.lower() and value not in (None, ""):
+        return "***"
+    if isinstance(value, str) and "://" in value:
+        return mask_url_password(value)
+    return value
 
 
 def display_config_summary(config: dict[str, Any]) -> list[str]:

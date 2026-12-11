@@ -343,6 +343,7 @@ def test_setup_keeps_existing_env_entries(fake_docker, isolated_env):
 
     text = env_path.read_text()
     assert text.startswith("MY_APP_SETTING=1\nPYWORKFLOW_REDIS_PASSWORD=already-there\n")
+    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
     config = yaml.safe_load((isolated_env / "pyworkflow.config.yaml").read_text())
     assert config["celery"]["broker"] == "redis://:already-there@localhost:6379/0"
 
@@ -574,3 +575,219 @@ def test_quickstart_uses_shell_exported_password_like_compose(
 
     config = yaml.safe_load((isolated_env / "pyworkflow.config.yaml").read_text())
     assert config["celery"]["broker"] == "redis://:fromshell@localhost:6379/0"
+
+
+# ---------------------------------------------------------------------------
+# Follow-up hardening: config files, existing configs, URL handling
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["postgres", "mysql"])
+def test_database_healthchecks_allow_for_first_start(name):
+    """Initialising a fresh data dir takes longer than interval * retries."""
+    doc = _load(GENERATORS[name]())
+    database = doc["services"][name]
+    assert database["healthcheck"].get("start_period")
+
+
+def test_setup_writes_config_and_backup_private(fake_docker, isolated_env):
+    _run_cli(["setup", "--non-interactive", "--storage", "sqlite"])
+    _run_cli(["setup", "--non-interactive", "--storage", "sqlite"])
+
+    for name in ("pyworkflow.config.yaml", "pyworkflow.config.yaml.backup"):
+        path = isolated_env / name
+        assert path.exists(), name
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, name
+
+
+def _existing_postgres_config(directory: Path, password: str = "keepme") -> None:
+    (directory / "pyworkflow.config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "module": "workflows",
+                "runtime": "celery",
+                "storage": {
+                    "type": "postgres",
+                    "host": "db.internal",
+                    "port": 6543,
+                    "user": "app",
+                    "password": password,
+                    "database": "flows",
+                },
+                "celery": {
+                    "broker": "redis://:brokersecret@localhost:6379/0",
+                    "result_backend": "redis://:brokersecret@localhost:6379/1",
+                },
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("choice", ["use", "view"])
+def test_setup_existing_config_hides_secrets_and_keeps_fields(
+    choice, fake_docker, isolated_env, monkeypatch
+):
+    pytest.importorskip("asyncpg")
+    _existing_postgres_config(isolated_env)
+    monkeypatch.setattr(setup_cmd, "select", lambda *_a, **_k: choice)
+    monkeypatch.setattr(setup_cmd, "confirm", lambda *_a, **_k: True)
+
+    result = _run_cli(["setup", "--skip-docker"])
+
+    assert "brokersecret" not in result.output
+    assert "keepme" not in result.output
+    storage = yaml.safe_load((isolated_env / "pyworkflow.config.yaml").read_text())["storage"]
+    assert storage["host"] == "db.internal"
+    assert int(storage["port"]) == 6543
+    assert storage["user"] == "app"
+    assert storage["database"] == "flows"
+    assert storage["password"] == "keepme"
+
+
+def test_flatten_drops_former_default_password():
+    flat = setup_cmd._flatten_yaml_config(
+        {"storage": {"type": "postgres", "host": "h", "password": "pyworkflow"}}
+    )
+    assert "postgres_password" not in flat
+    assert flat["postgres_host"] == "h"
+
+
+def test_flatten_joins_list_fields():
+    flat = setup_cmd._flatten_yaml_config(
+        {"storage": {"type": "cassandra", "contact_points": ["a", "b"]}}
+    )
+    assert flat["cassandra_contact_points"] == "a,b"
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("redis://localhost:6379/0", "redis://:pw@localhost:6379/0"),
+        ("redis://localhost", "redis://:pw@localhost/0"),
+        (
+            "redis://127.0.0.1:6379/2?ssl_cert_reqs=none",
+            "redis://:pw@127.0.0.1:6379/2?ssl_cert_reqs=none",
+        ),
+        ("redis://:old@localhost:6379/0", "redis://:pw@localhost:6379/0"),
+    ],
+)
+def test_with_local_redis_password_replaces_only_credentials(url, expected):
+    assert setup_cmd._with_local_redis_password(url, "pw", 0) == expected
+
+
+def test_with_local_redis_password_encodes_password():
+    url = setup_cmd._with_local_redis_password("redis://localhost:6379/0", "a@b/c", 0)
+    assert url == "redis://:a%40b%2Fc@localhost:6379/0"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "redis://redis.example.com:6379/0",
+        "redis://localhost:6380/0",
+        "redis://localhost:0/0",
+        "redis://localhost:notaport/0",
+        "sentinel://localhost:26379",
+    ],
+)
+def test_with_local_redis_password_leaves_other_brokers_alone(url):
+    assert setup_cmd._with_local_redis_password(url, "pw", 0) == url
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        (
+            "redis://:s3cret@a:6379/0;redis://:s3cret@b:6379/0",
+            "redis://:***@a:6379/0;redis://:***@b:6379/0",
+        ),
+        ("redis://u:s3cret@host:bad/0", "redis://u:***@host:bad/0"),
+        ("redis://u:s3cret@[bad/0", "***"),
+        ("redis://host:6379/0", "redis://host:6379/0"),
+    ],
+)
+def test_mask_url_password_lists_and_unparseable_urls(url, expected):
+    assert mask_url_password(url) == expected
+
+
+def test_redact_config_masks_nested_passwords_and_urls():
+    from pyworkflow.cli.utils.config_generator import redact_config
+
+    redacted = redact_config(
+        {
+            "storage": {"password": "p1", "dsn": "postgresql://u:p2@h/db"},
+            "celery": {"broker": "redis://:p3@h:6379/0"},
+            "list": ["redis://:p4@h:6379/0"],
+        }
+    )
+    assert not re.search(r"p[1-4]\b", yaml.safe_dump(redacted))
+
+
+def test_cli_ignores_broken_yaml_config(isolated_env, monkeypatch):
+    (isolated_env / "pyworkflow.config.yaml").write_text("celery: [unclosed\n")
+    _run_cli(["--help"])
+    assert "PYWORKFLOW_CELERY_BROKER" not in os.environ
+
+    def broken():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("pyworkflow.discovery._load_yaml_config", broken)
+    _run_cli(["--help"])
+    assert "PYWORKFLOW_CELERY_BROKER" not in os.environ
+
+
+def test_cli_does_not_export_nul_bytes(isolated_env):
+    (isolated_env / "pyworkflow.config.yaml").write_text(
+        'celery:\n  broker: "redis://:p\\0w@localhost:6379/0"\n'
+    )
+    _run_cli(["--help"])
+    assert "PYWORKFLOW_CELERY_BROKER" not in os.environ
+
+
+def test_quickstart_declined_env_change_leaves_project_untouched(
+    fake_docker, isolated_env, monkeypatch
+):
+    env_path = isolated_env / ".env"
+    env_path.write_text("OTHER=1\n")
+    monkeypatch.setattr(quickstart_cmd, "confirm", lambda *_a, **_k: True)
+    # Answer the interactive questions, but decline adding to the existing .env.
+    monkeypatch.setattr(quickstart_cmd, "select", lambda _q, choices, **_k: choices[0]["value"])
+    monkeypatch.setattr(quickstart_cmd, "ensure_env_secrets", _declining_ensure_env_secrets)
+
+    result = CliRunner().invoke(main, ["quickstart"], catch_exceptions=False)
+
+    assert result.exit_code != 0
+    assert env_path.read_text() == "OTHER=1\n"
+    assert not (isolated_env / "workflows").exists()
+    assert not (isolated_env / "pyworkflow.config.yaml").exists()
+
+
+def _declining_ensure_env_secrets(path, keys, provided=None, confirm=None):
+    from pyworkflow.cli.utils.env_file import ensure_env_secrets
+
+    return ensure_env_secrets(path, keys, provided=provided, confirm=lambda _q: False)
+
+
+@pytest.mark.skipif(not _docker_compose_available(), reason="docker compose not available")
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\ufeffPYWORKFLOW_REDIS_PASSWORD=abc\n",
+        "PYWORKFLOW_REDIS_PASSWORD=abc # note\n",
+        "PYWORKFLOW_REDIS_PASSWORD='abc'\n",
+        "export PYWORKFLOW_REDIS_PASSWORD=abc\n",
+    ],
+)
+def test_env_file_parsing_matches_docker_compose(tmp_path, text):
+    """The password the config gets must be the one compose gives Redis."""
+    from pyworkflow.cli.utils.env_file import read_env_file
+
+    (tmp_path / ".env").write_text(text, encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n  x:\n    image: redis:7-alpine\n"
+        "    environment:\n      P: ${PYWORKFLOW_REDIS_PASSWORD:?missing}\n"
+    )
+    result = _compose_config(tmp_path, "docker-compose.yml")
+    assert result.returncode == 0, result.stderr
+    compose_value = json.loads(result.stdout)["services"]["x"]["environment"]["P"]
+    assert read_env_file(tmp_path / ".env")["PYWORKFLOW_REDIS_PASSWORD"] == compose_value

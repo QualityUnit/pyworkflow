@@ -2,9 +2,10 @@
 
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import click
+import yaml
 
 from pyworkflow.cli.output.formatters import (
     print_error,
@@ -18,6 +19,7 @@ from pyworkflow.cli.utils.config_generator import (
     generate_yaml_config,
     load_yaml_config,
     mask_url_password,
+    redact_config,
     write_yaml_config,
 )
 from pyworkflow.cli.utils.docker_manager import (
@@ -32,7 +34,6 @@ from pyworkflow.cli.utils.docker_manager import (
     generate_docker_compose_content,
     generate_mysql_docker_compose_content,
     generate_postgres_docker_compose_content,
-    local_redis_url,
     run_docker_command,
     stack_secret_vars,
     write_docker_compose,
@@ -42,6 +43,7 @@ from pyworkflow.cli.utils.env_file import (
     ensure_env_secrets,
     is_private,
     shell_overrides,
+    validate_secret_input,
 )
 from pyworkflow.cli.utils.interactive import (
     confirm,
@@ -53,6 +55,39 @@ from pyworkflow.cli.utils.interactive import (
 )
 
 _GENERATE_HINT = "(leave empty to generate a random one)"
+
+#: Database password that earlier versions of `pyworkflow setup` used by default.
+_LEGACY_DEFAULT_PASSWORD = "pyworkflow"
+
+#: storage.<key> in pyworkflow.config.yaml -> setup's flat config key, per backend.
+_STORAGE_FIELDS: dict[str, dict[str, str]] = {
+    "postgres": {
+        "host": "postgres_host",
+        "port": "postgres_port",
+        "user": "postgres_user",
+        "password": "postgres_password",
+        "database": "postgres_database",
+    },
+    "mysql": {
+        "host": "mysql_host",
+        "port": "mysql_port",
+        "user": "mysql_user",
+        "password": "mysql_password",
+        "database": "mysql_database",
+    },
+    "dynamodb": {
+        "table_name": "dynamodb_table_name",
+        "region": "dynamodb_region",
+        "endpoint_url": "dynamodb_endpoint_url",
+    },
+    "cassandra": {
+        "contact_points": "cassandra_contact_points",
+        "port": "cassandra_port",
+        "keyspace": "cassandra_keyspace",
+        "username": "cassandra_user",
+        "password": "cassandra_password",
+    },
+}
 
 
 def _flatten_yaml_config(nested_config: dict) -> dict:
@@ -79,15 +114,37 @@ def _flatten_yaml_config(nested_config: dict) -> dict:
     """
     storage = nested_config.get("storage", {})
     celery = nested_config.get("celery", {})
+    storage_type = storage.get("type", "file")
 
-    return {
+    flat = {
         "module": nested_config.get("module"),
         "runtime": nested_config.get("runtime", "celery"),
-        "storage_type": storage.get("type", "file"),
+        "storage_type": storage_type,
         "storage_path": storage.get("base_path") or storage.get("path"),
         "broker_url": celery.get("broker", "redis://localhost:6379/0"),
         "result_backend": celery.get("result_backend", "redis://localhost:6379/1"),
     }
+
+    # Keep the backend's connection settings so that regenerating the config
+    # does not drop them.
+    for yaml_key, flat_key in _STORAGE_FIELDS.get(storage_type, {}).items():
+        value = storage.get(yaml_key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, list):
+            value = ",".join(str(item) for item in value)
+        flat[flat_key] = str(value)
+
+    password_key = f"{storage_type}_password"
+    if flat.get(password_key) == _LEGACY_DEFAULT_PASSWORD:
+        # Treat the former default as unset so that a random one is generated.
+        del flat[password_key]
+        print_warning(
+            f"  The existing configuration uses the former default {storage_type} password; "
+            "a random one will be generated. A database volume created earlier keeps the "
+            "old password until you change it in the database."
+        )
+    return flat
 
 
 @click.command(name="setup")
@@ -218,11 +275,11 @@ def _run_setup(
 
         elif choice == "view":
             # Display config
-            print_info("\nCurrent configuration:")
+            print_info("\nCurrent configuration (passwords hidden):")
             print_info("-" * 50)
-            with open(existing_config) as f:
-                for line in f:
-                    print_info(f"  {line.rstrip()}")
+            redacted = redact_config(load_yaml_config(existing_config))
+            for line in yaml.safe_dump(redacted, sort_keys=False).splitlines():
+                print_info(f"  {line}")
             print_info("-" * 50)
 
             if confirm("\nUse this configuration?"):
@@ -599,7 +656,9 @@ def _run_interactive_configuration(
                 "Database user:",
                 default="pyworkflow",
             )
-            postgres_password = password(f"Database password {_GENERATE_HINT}:")
+            postgres_password = password(
+                f"Database password {_GENERATE_HINT}:", validate=validate_secret_input
+            )
             if postgres_password:
                 config_data["postgres_password"] = postgres_password
 
@@ -630,7 +689,9 @@ def _run_interactive_configuration(
                 "Database user:",
                 default="pyworkflow",
             )
-            mysql_password = password(f"Database password {_GENERATE_HINT}:")
+            mysql_password = password(
+                f"Database password {_GENERATE_HINT}:", validate=validate_secret_input
+            )
             if mysql_password:
                 config_data["mysql_password"] = mysql_password
 
@@ -689,7 +750,9 @@ def _run_interactive_configuration(
                     "Cassandra user:",
                     default="cassandra",
                 )
-                cassandra_password = password(f"Cassandra password {_GENERATE_HINT}:")
+                cassandra_password = password(
+                    f"Cassandra password {_GENERATE_HINT}:", validate=validate_secret_input
+                )
                 if cassandra_password:
                     config_data["cassandra_password"] = cassandra_password
 
@@ -928,18 +991,26 @@ def _with_local_redis_password(url: str, redis_password: str, default_db: int) -
     """
     try:
         parts = urlsplit(url)
-        host, port = parts.hostname, parts.port or 6379
+        host = parts.hostname
+        port = 6379 if parts.port is None else parts.port
     except ValueError:
-        return url
-    if parts.scheme != "redis" or host not in ("localhost", LOOPBACK_HOST) or port != 6379:
+        host, port = None, None
+    if (
+        host is None
+        or parts.scheme != "redis"
+        or host not in ("localhost", LOOPBACK_HOST)
+        or port != 6379
+    ):
         print_warning(
             f"  Broker {mask_url_password(url)} is not the Docker Redis; "
             f"leaving its credentials unchanged."
         )
         return url
-    db_text = parts.path.lstrip("/")
-    db = int(db_text) if db_text.isdigit() else default_db
-    return local_redis_url(redis_password, db, host=host)
+    # Replace only the credentials; keep host, port, database and query options.
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    path = parts.path if parts.path.strip("/") else f"/{default_db}"
+    netloc = f":{quote(redis_password, safe='')}@{hostport}"
+    return urlunsplit(parts._replace(netloc=netloc, path=path))
 
 
 def _prepare_stack_secrets(config_data: dict[str, str], non_interactive: bool) -> None:

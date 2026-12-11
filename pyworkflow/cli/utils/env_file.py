@@ -13,9 +13,12 @@ initialised with.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import secrets
 import stat
+import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
@@ -30,8 +33,28 @@ ENV_FILE_HEADER = """\
 """
 
 
+#: Characters allowed in stack credentials. They are embedded in Redis/DB URLs
+#: and interpolated by docker compose, so only URL-unreserved characters are
+#: accepted; anything else would need quoting that compose, dotenv parsers and
+#: URL parsers do not agree on.
+_SAFE_SECRET = re.compile(r"^[A-Za-z0-9._~-]+$")
+SAFE_SECRET_HINT = "letters, digits and . _ ~ - only"
+
+
 class EnvFileError(Exception):
     """Raised when the ``.env`` file cannot be updated safely."""
+
+
+def is_safe_secret(value: str) -> bool:
+    """Return True if ``value`` can be stored and embedded in URLs without quoting."""
+    return bool(_SAFE_SECRET.match(value))
+
+
+def validate_secret_input(value: str) -> bool | str:
+    """Prompt validator: empty (generate one) or a URL-safe password."""
+    if not value or is_safe_secret(value):
+        return True
+    return f"Use {SAFE_SECRET_HINT}, or leave empty to generate one"
 
 
 def generate_secret() -> str:
@@ -45,10 +68,14 @@ def generate_secret() -> str:
 
 
 def _parse_value(raw: str) -> str:
+    """Parse a dotenv value the way docker compose does for the common cases."""
     value = raw.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1]
-    return value
+    if value[:1] in ("'", '"'):
+        end = value.find(value[0], 1)
+        if end != -1:
+            return value[1:end]
+    # Unquoted: a `#` preceded by whitespace starts a comment.
+    return re.split(r"\s#", value, maxsplit=1)[0].rstrip()
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -62,7 +89,7 @@ def read_env_file(path: Path) -> dict[str, str]:
         return {}
 
     values: dict[str, str] = {}
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
@@ -85,20 +112,31 @@ def _write_new_file(path: Path, content: str) -> None:
         f.write(content)
 
 
+def _make_private(path: Path, fd: int | None = None) -> None:
+    if fd is not None and hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+    else:
+        os.chmod(path, 0o600)
+
+
 def _append_to_file(path: Path, content: str) -> None:
     flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     with os.fdopen(fd, "a") as f:
-        os.fchmod(f.fileno(), 0o600)
+        _make_private(path, f.fileno())
         f.write(content)
 
 
 def _replace_file(path: Path, content: str) -> None:
-    tmp = path.with_name(f".{path.name}.pyworkflow-tmp")
-    if tmp.exists() or tmp.is_symlink():
-        tmp.unlink()
-    _write_new_file(tmp, content)
-    os.replace(tmp, path)
+    """Atomically replace ``path``; the temporary file is private and cleaned up."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.replace(tmp_name, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
 
 
 def is_private(path: Path) -> bool:
@@ -178,6 +216,13 @@ def ensure_env_secrets(
         else:
             result[key] = current
 
+    unsafe = sorted(key for key, value in result.items() if not is_safe_secret(value))
+    if unsafe:
+        raise EnvFileError(
+            f"{', '.join(unsafe)} in {path} must use {SAFE_SECRET_HINT}: the value is "
+            "embedded in connection URLs."
+        )
+
     if not existed:
         lines = [f"{key}={value}" for key, value in to_add.items()]
         _write_new_file(path, ENV_FILE_HEADER + "\n".join(lines) + "\n")
@@ -195,7 +240,7 @@ def ensure_env_secrets(
 
     if to_replace:
         new_lines = []
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
             stripped = line.strip()
             if stripped.startswith("export "):
                 stripped = stripped[len("export ") :].lstrip()
@@ -214,5 +259,10 @@ def ensure_env_secrets(
         block = "\n# Added by `pyworkflow setup`: local stack credentials\n"
         block += "".join(f"{key}={value}\n" for key, value in to_add.items())
         _append_to_file(path, prefix + block)
+
+    if not is_private(path):
+        # The file holds stack credentials; keep it private even when nothing
+        # had to be added.
+        _make_private(path)
 
     return result

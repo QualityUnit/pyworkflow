@@ -135,7 +135,13 @@ def stack_secret_vars(storage_type: str, cassandra_auth: bool = False) -> list[s
 
 
 def local_redis_url(password: str, db: int, host: str = "localhost", port: int = 6379) -> str:
-    """Build an authenticated Redis URL (the password must be URL-safe, e.g. hex)."""
+    """
+    Build an authenticated Redis URL.
+
+    ``password`` is inserted verbatim so that a compose ``${VAR}`` reference
+    stays intact; stack secrets are restricted to URL-safe characters
+    (see :func:`pyworkflow.cli.utils.env_file.is_safe_secret`).
+    """
     return f"redis://:{password}@{host}:{port}/{db}"
 
 
@@ -426,7 +432,9 @@ def generate_postgres_docker_compose_content(
                 "POSTGRES_DB": database,
             },
             "volumes": ["postgres_data:/var/lib/postgresql/data"],
-            "healthcheck": _healthcheck(["CMD", "pg_isready", "-U", user, "-d", database]),
+            "healthcheck": _healthcheck(
+                ["CMD", "pg_isready", "-U", user, "-d", database], start_period="30s"
+            ),
             "restart": "unless-stopped",
         },
         "redis": _redis_service(),
@@ -495,7 +503,10 @@ def generate_mysql_docker_compose_content(
                     "CMD-SHELL",
                     'MYSQL_PWD="$$MYSQL_PASSWORD" mysqladmin ping -h localhost '
                     '-u "$$MYSQL_USER" --silent',
-                ]
+                ],
+                # First start initialises the data directory (~25s or more);
+                # failures during start_period do not count against retries.
+                start_period="60s",
             ),
             "restart": "unless-stopped",
         },

@@ -109,13 +109,17 @@ def _legacy_hook_belongs_to_step(
     return owners == {step_id}
 
 
-def _find_hook_events(events: Iterable[Event], hook_id: str) -> tuple[Event | None, Event | None]:
+def _find_hook_events(
+    events: Iterable[Event], hook_id: str, owner_step_id: str | None
+) -> tuple[Event | None, Event | None]:
     """
     Return the (HOOK_RECEIVED, HOOK_CREATED) events recorded for ``hook_id``.
 
-    ``events`` is in log order. An answer counts only if it was recorded after
-    the hook was created, as resume_hook() guarantees; anything else in the log
-    under the same id is ignored.
+    Only a HOOK_CREATED whose recorded ``step_id`` equals ``owner_step_id``
+    counts: step-scoped hooks always record the step that created them, and
+    legacy hooks (``owner_step_id=None``) never record one. ``events`` is in log
+    order, and an answer counts only if it was recorded after that HOOK_CREATED,
+    as resume_hook() guarantees; anything else under the same id is ignored.
     """
     hook_received = None
     hook_created = None
@@ -123,7 +127,8 @@ def _find_hook_events(events: Iterable[Event], hook_id: str) -> tuple[Event | No
         if event.data.get("hook_id") != hook_id:
             continue
         if event.type == EventType.HOOK_CREATED:
-            hook_created = event
+            if event.data.get("step_id") == owner_step_id:
+                hook_created = event
         elif event.type == EventType.HOOK_RECEIVED and hook_created is not None:
             hook_received = event
     return hook_received, hook_created
@@ -222,13 +227,13 @@ async def step_hook(
 
     # Check if hook result is already available (from previous execution)
     events = await storage.get_events(ctx.run_id)
-    hook_received, hook_created_event = _find_hook_events(events, hook_id)
+    hook_received, hook_created_event = _find_hook_events(events, hook_id, signal_step_id)
 
     if hook_created_event is None:
         # A step suspended by an older worker waits on a hook with the legacy
         # id. Keep using that hook, but only if it provably belongs to this step.
         legacy_id = _legacy_step_hook_id(name, hook_index)
-        legacy_received, legacy_created = _find_hook_events(events, legacy_id)
+        legacy_received, legacy_created = _find_hook_events(events, legacy_id, None)
         if legacy_created is not None and _legacy_hook_belongs_to_step(
             events, ctx.run_id, legacy_id, signal_step_id
         ):
@@ -322,7 +327,8 @@ async def step_hook(
         timeout_seconds=timeout_seconds,
         name=name,
     )
-    # Record which step owns the hook (informational; the id already scopes it).
+    # Record which step owns the hook: lookups only accept a HOOK_CREATED
+    # recorded by the same step (see _find_hook_events).
     hook_event.data["step_id"] = signal_step_id
     await storage.record_event(hook_event)
 

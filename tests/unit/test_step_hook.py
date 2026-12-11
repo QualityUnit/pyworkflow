@@ -17,6 +17,15 @@ from pyworkflow.storage.memory import InMemoryStorageBackend
 from pyworkflow.storage.schemas import RunStatus, WorkflowRun
 
 
+def _owned_hook_created(**kwargs):
+    """HOOK_CREATED as step_hook() records it for step ``step_test_abc123``."""
+    from pyworkflow.engine.events import create_hook_created_event
+
+    event = create_hook_created_event(**kwargs)
+    event.data["step_id"] = "step_test_abc123"
+    return event
+
+
 class TestStepHook:
     """Tests for step_hook() primitive."""
 
@@ -642,7 +651,6 @@ class TestStepHookTimeout:
         """Re-execution after the deadline returns STEP_HOOK_TIMEOUT (on_timeout="return")."""
         from datetime import UTC, datetime, timedelta
 
-        from pyworkflow.engine.events import create_hook_created_event
         from pyworkflow.primitives.step_hook import STEP_HOOK_TIMEOUT, StepHookTimeout
 
         storage = InMemoryStorageBackend()
@@ -652,7 +660,7 @@ class TestStepHookTimeout:
         )
         # Simulate a prior execution that created the hook with a now-past deadline
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
                 hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",
@@ -676,15 +684,13 @@ class TestStepHookTimeout:
         """Legacy mode keeps waiting: expired hook re-suspends without resume_at."""
         from datetime import UTC, datetime, timedelta
 
-        from pyworkflow.engine.events import create_hook_created_event
-
         storage = InMemoryStorageBackend()
         run_id = "test_run_to_4"
         await storage.create_run(
             WorkflowRun(run_id=run_id, workflow_name="test_workflow", status=RunStatus.RUNNING)
         )
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
                 hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",
@@ -709,7 +715,6 @@ class TestStepHookTimeout:
         from datetime import UTC, datetime, timedelta
 
         from pyworkflow.engine.events import (
-            create_hook_created_event,
             create_hook_received_event,
         )
         from pyworkflow.serialization.encoder import serialize
@@ -720,7 +725,7 @@ class TestStepHookTimeout:
             WorkflowRun(run_id=run_id, workflow_name="test_workflow", status=RunStatus.RUNNING)
         )
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
                 hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",
@@ -750,8 +755,6 @@ class TestStepHookTimeout:
         """Re-execution before the deadline re-suspends carrying the original deadline."""
         from datetime import UTC, datetime, timedelta
 
-        from pyworkflow.engine.events import create_hook_created_event
-
         storage = InMemoryStorageBackend()
         run_id = "test_run_to_6"
         await storage.create_run(
@@ -759,7 +762,7 @@ class TestStepHookTimeout:
         )
         deadline = datetime.now(UTC) + timedelta(seconds=120)
         await storage.record_event(
-            create_hook_created_event(
+            _owned_hook_created(
                 run_id=run_id,
                 hook_id=step_hook_id("step_test_abc123", "tick", 0),
                 token="tok",

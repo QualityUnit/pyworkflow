@@ -497,6 +497,31 @@ class TestStepHookIdScoping:
             assert await step_hook("approve") == "real"
 
     @pytest.mark.asyncio
+    async def test_hook_created_by_another_step_is_ignored(self):
+        """A HOOK_CREATED (and its answer) under this step's id but recorded for
+        another step is never used: the step creates and waits on its own hook."""
+        from pyworkflow.primitives.step_hook import step_hook_id
+
+        storage = InMemoryStorageBackend()
+        run_id = "scope_foreign_owner"
+        await _new_run(storage, run_id)
+        hook_id = step_hook_id("step_mine_1", "approve", 0)
+        foreign = create_hook_created_event(
+            run_id=run_id, hook_id=hook_id, token=create_hook_token(run_id, hook_id), name="x"
+        )
+        foreign.data["step_id"] = "step_other_1"
+        await storage.record_event(foreign)
+        await storage.record_event(
+            create_hook_received_event(run_id=run_id, hook_id=hook_id, payload=serialize("no"))
+        )
+        async with _in_step(storage, run_id, "step_mine_1"):
+            with pytest.raises(SuspensionSignal) as exc:
+                await step_hook("approve")
+        assert exc.value.data["hook_id"] == hook_id
+        created = [e for e in await storage.get_events(run_id) if e.type == EventType.HOOK_CREATED]
+        assert [e.data["step_id"] for e in created] == ["step_other_1", "step_mine_1"]
+
+    @pytest.mark.asyncio
     async def test_hook_created_event_records_the_step(self):
         storage = InMemoryStorageBackend()
         run_id = "scope_event"
@@ -664,3 +689,69 @@ class TestLegacyStepHookIds:
         )
         async with _in_step(storage, run_id, "step_b_1"):
             assert await step_hook("approve") == "new"
+
+
+# =============================================================================
+# Long hook names on file storage
+# =============================================================================
+
+
+class TestFileStorageLongHookIds:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name_length", [200, 400])
+    async def test_long_step_hook_name_round_trip(self, tmp_path, name_length):
+        """Step-scoped ids are longer than before; hook records whose file name
+        would exceed the filesystem limit are stored under a digest-based name."""
+        from pyworkflow import configure, reset_config, resume_hook, start
+        from pyworkflow.core.step import step
+        from pyworkflow.core.workflow import workflow
+        from pyworkflow.serialization.decoder import deserialize_args
+        from pyworkflow.storage.file import FileStorageBackend
+        from pyworkflow.storage.schemas import HookStatus
+
+        name = "n" * name_length
+        tokens: list[str] = []
+
+        @step(name=f"long_hook_step_{name_length}")
+        async def ask():
+            async def remember(token: str) -> None:
+                tokens.append(token)
+
+            return await step_hook(name, on_created=remember)
+
+        @workflow(name=f"long_hook_wf_{name_length}")
+        async def wf():
+            return await ask()
+
+        reset_config()
+        try:
+            storage = FileStorageBackend(base_path=str(tmp_path))
+            configure(storage=storage)
+            run_id = await start(wf, durable=True, storage=storage)
+            assert (await storage.get_run(run_id)).status == RunStatus.SUSPENDED
+            hook_id = tokens[0].split(":", 1)[1]
+
+            hook = await storage.get_hook(hook_id, run_id)
+            assert hook is not None and hook.hook_id == hook_id
+            assert (await storage.get_hook(hook_id)).hook_id == hook_id
+            assert (await storage.get_hook_by_token(tokens[0])).hook_id == hook_id
+            assert [h.hook_id for h in await storage.list_hooks(run_id=run_id)] == [hook_id]
+
+            await resume_hook(tokens[0], {"ok": True}, storage=storage)
+            run = await storage.get_run(run_id)
+            assert run.status == RunStatus.COMPLETED
+            assert deserialize_args(run.result)[0] == {"ok": True}
+            assert (await storage.get_hook(hook_id, run_id)).status == HookStatus.RECEIVED
+        finally:
+            reset_config()
+
+    @pytest.mark.asyncio
+    async def test_short_hook_ids_keep_readable_file_names(self, tmp_path):
+        from pyworkflow.storage.file import FileStorageBackend
+        from pyworkflow.storage.schemas import Hook
+
+        storage = FileStorageBackend(base_path=str(tmp_path))
+        await storage.create_hook(
+            Hook(hook_id="step_hook_a_0", run_id="run_1", name="a", token="run_1:step_hook_a_0")
+        )
+        assert (tmp_path / "hooks" / "run_1__step_hook_a_0.json").exists()

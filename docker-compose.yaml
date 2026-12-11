@@ -59,7 +59,7 @@ services:
 
   # PyWorkflow Dashboard Backend
   pyworkflow-dashboard-backend:
-    image: yashabro/pyworkflow-dashboard-backend:0.4.2
+    image: yashabro/pyworkflow-dashboard-backend:0.5.0
     platform: linux/amd64
     container_name: pyworkflow-dashboard-backend
     working_dir: /app/project
@@ -93,7 +93,7 @@ services:
 
   # PyWorkflow Dashboard Frontend
   pyworkflow-dashboard-frontend:
-    image: yashabro/pyworkflow-dashboard-frontend:0.4.2
+    image: yashabro/pyworkflow-dashboard-frontend:0.5.0
     platform: linux/amd64
     container_name: pyworkflow-dashboard-frontend
     ports:
@@ -107,7 +107,7 @@ services:
 
   # Celery worker for workflow orchestration
   celery-workflow-worker:
-    image: yashabro/pyworkflow-dashboard-backend:0.4.2
+    image: yashabro/pyworkflow-dashboard-backend:0.5.0
     platform: linux/amd64
     container_name: pyworkflow-workflow-worker
     working_dir: /app/project
@@ -133,7 +133,7 @@ services:
 
   # Celery worker for step execution (scalable)
   celery-step-worker:
-    image: yashabro/pyworkflow-dashboard-backend:0.4.2
+    image: yashabro/pyworkflow-dashboard-backend:0.5.0
     platform: linux/amd64
     container_name: pyworkflow-step-worker
     working_dir: /app/project
@@ -159,7 +159,7 @@ services:
 
   # Celery Beat for scheduled tasks (optional)
   celery-beat:
-    image: yashabro/pyworkflow-dashboard-backend:0.4.2
+    image: yashabro/pyworkflow-dashboard-backend:0.5.0
     platform: linux/amd64
     container_name: pyworkflow-celery-beat
     working_dir: /app/project

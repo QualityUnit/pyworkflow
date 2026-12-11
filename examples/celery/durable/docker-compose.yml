@@ -18,7 +18,7 @@ services:
     restart: unless-stopped
 
   dashboard-backend:
-    image: yashabro/pyworkflow-dashboard-backend:0.4.2
+    image: yashabro/pyworkflow-dashboard-backend:0.5.0
     platform: linux/amd64
     container_name: pyworkflow-dashboard-backend
     working_dir: /app/project
@@ -43,7 +43,7 @@ services:
     restart: unless-stopped
 
   dashboard-frontend:
-    image: yashabro/pyworkflow-dashboard-frontend:0.4.2
+    image: yashabro/pyworkflow-dashboard-frontend:0.5.0
     platform: linux/amd64
     container_name: pyworkflow-dashboard-frontend
     ports:

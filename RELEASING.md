@@ -45,9 +45,13 @@ Update the version in these places (they must match):
    `examples/celery/durable/docker-compose.yml` (`yashabro/pyworkflow-dashboard-*:<version>`).
    `tests/unit/test_cli_compose_security.py` fails until they match.
 
-4. Commit version bump:
+4. **dashboard/backend/poetry.lock**: it pins the `pyworkflow-engine` path dependency at the
+   package version. Run `poetry -C dashboard/backend lock` and check that the diff is the single
+   `version = ...` line.
+
+5. Commit version bump:
    ```bash
-   git add pyproject.toml pyworkflow/__init__.py docker-compose.yaml examples/celery/durable/docker-compose.yml
+   git add pyproject.toml pyworkflow/__init__.py docker-compose.yaml examples/celery/durable/docker-compose.yml dashboard/backend/poetry.lock
    git commit -m "chore: bump version to 0.2.0"
    git push origin main
    ```

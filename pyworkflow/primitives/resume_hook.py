@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import re
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -163,16 +164,28 @@ def issue_hook_token(run_id: str, hook_id: str) -> tuple[str, str]:
     return token, hash_hook_token(token)
 
 
-def _redact(run_id: str, hook_id: str, secret: str | None) -> str:
-    """Hook reference safe for messages and logs (never includes the secret)."""
-    ref = create_hook_token(run_id, hook_id)
+def _safe_part(value: str) -> str:
+    """Drop anything from a secret marker on, so unverified input never echoes a secret."""
+    index = value.find(HOOK_TOKEN_SECRET_PREFIX)
+    return value if index < 0 else value[:index] + HOOK_TOKEN_SECRET_PREFIX + "***"
+
+
+def _redact(run_id: str, hook_id: str, secret: str | None = None) -> str:
+    """Hook reference safe for messages and logs (never includes a secret)."""
+    ref = create_hook_token(_safe_part(run_id), _safe_part(hook_id))
     return f"{ref}{HOOK_TOKEN_SEPARATOR}{HOOK_TOKEN_SECRET_PREFIX}***" if secret else ref
 
 
 def _legacy_tokens_allowed() -> bool:
     from pyworkflow.config import get_config
 
-    return bool(getattr(get_config(), "allow_legacy_hook_tokens", False))
+    return getattr(get_config(), "allow_legacy_hook_tokens", False) is True
+
+
+def _hook_created_events(events: list[Event], hook_id: str) -> list[Event]:
+    return [
+        e for e in events if e.type == EventType.HOOK_CREATED and e.data.get("hook_id") == hook_id
+    ]
 
 
 async def _authenticate_hook_token(
@@ -188,20 +201,17 @@ async def _authenticate_hook_token(
         InvalidTokenError: If the token is malformed
         HookNotFoundError: If no hook accepts this token. Unknown hooks, wrong
             secrets and rejected legacy tokens all raise this error, so callers
-            cannot tell them apart.
+            cannot tell them apart. Neither the error nor the log carries the
+            presented token's secret part.
     """
     run_id, hook_id, secret = split_hook_token(token)
     redacted = _redact(run_id, hook_id, secret)
+    log_ctx = {"run_id": _safe_part(run_id), "hook_id": _safe_part(hook_id)}
 
     events = await storage.get_events(run_id)
-    created = [
-        e for e in events if e.type == EventType.HOOK_CREATED and e.data.get("hook_id") == hook_id
-    ]
-    if not created:
-        logger.warning(f"Hook not found: {hook_id}", run_id=run_id, hook_id=hook_id)
-        raise HookNotFoundError(redacted)
+    created = _hook_created_events(events, hook_id)
 
-    if secret is not None:
+    if secret is not None and created:
         presented = hash_hook_token(token)
         # Racing executions may each have recorded HOOK_CREATED with their own
         # token; any of them is valid. Compare against every digest.
@@ -212,41 +222,100 @@ async def _authenticate_hook_token(
                 matched = True
         if matched:
             return run_id, hook_id, events
-        logger.warning(
-            f"Hook token rejected for hook {hook_id}: secret does not match",
-            run_id=run_id,
-            hook_id=hook_id,
-        )
+        logger.warning(f"Hook token rejected for {redacted}: secret does not match", **log_ctx)
+        raise HookNotFoundError(redacted)
+
+    if secret is not None:
+        # No hook by that id. A hook created before tokens carried a secret may
+        # have a name that merely ends in something secret-shaped; treat the
+        # whole token as a legacy reference for that case only.
+        legacy_hook_id = f"{hook_id}{HOOK_TOKEN_SEPARATOR}{secret}"
+        created = _hook_created_events(events, legacy_hook_id)
+        if not created:
+            logger.warning(f"Hook not found: {redacted}", **log_ctx)
+            raise HookNotFoundError(redacted)
+        hook_id = legacy_hook_id
+
+    if not created:
+        logger.warning(f"Hook not found: {redacted}", **log_ctx)
         raise HookNotFoundError(redacted)
 
     # Token without a secret: only hooks created before the hardening can
-    # accept it, and only when the operator has opted in.
-    if not any(not e.data.get("token_hash") for e in created):
+    # accept it, and only when the operator has opted in. If any creation
+    # record of this hook carries a digest, the hook always needs its secret.
+    if any(e.data.get("token_hash") for e in created):
         logger.warning(
-            f"Hook token rejected for hook {hook_id}: the token has no secret",
-            run_id=run_id,
-            hook_id=hook_id,
+            f"Hook token rejected for {redacted}: the hook requires a token with a secret",
+            **log_ctx,
         )
         raise HookNotFoundError(redacted)
 
     if not _legacy_tokens_allowed():
         logger.warning(
-            f"Legacy hook token rejected for hook {hook_id}. The hook was created "
-            "before hook tokens carried a secret. To resume such hooks during an "
-            "upgrade, set allow_legacy_hook_tokens=True "
-            "(PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS=true), or resume it as an "
-            "operator with `pyworkflow hooks resume`.",
-            run_id=run_id,
-            hook_id=hook_id,
+            f"Legacy hook token rejected for {redacted}. The hook was created before hook tokens "
+            "carried a secret. To resume such hooks during an upgrade, set "
+            "allow_legacy_hook_tokens=True (PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS=true), "
+            "or resume it with resume_hook_by_id() or `pyworkflow hooks resume`.",
+            **log_ctx,
         )
         raise HookNotFoundError(redacted)
 
     logger.warning(
-        f"Accepted legacy hook token for hook {hook_id} (allow_legacy_hook_tokens is enabled)",
-        run_id=run_id,
-        hook_id=hook_id,
+        f"Accepted legacy hook token for {redacted} (allow_legacy_hook_tokens is enabled)",
+        **log_ctx,
     )
     return run_id, hook_id, events
+
+
+def _exception_mentions(exc: BaseException, needle: str) -> bool:
+    """True if ``needle`` appears in the exception, its notes or its cause chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        try:
+            texts = [str(current), repr(current), *getattr(current, "__notes__", [])]
+        except Exception:
+            return True  # cannot inspect it: assume the worst
+        if any(needle in text for text in texts):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+async def invoke_on_created(
+    callback: Callable[[str], Awaitable[None]], token: str, hook_id: str
+) -> None:
+    """
+    Hand a freshly minted token to the workflow's ``on_created`` callback.
+
+    If the callback fails with an error whose message (or cause) contains the
+    token, for example an HTTP error that quotes the webhook URL, the error is
+    replaced by one that names the hook but withholds the message. Otherwise
+    the token would end up in logs and in the persisted run error. Errors that
+    do not mention the token propagate unchanged.
+    """
+    try:
+        await callback(token)
+    except Exception as exc:
+        _run_id, _hook_id, secret = split_hook_token(token)
+        if not secret or not _exception_mentions(exc, secret):
+            raise
+        from pyworkflow.core.exceptions import FatalError, RetryableError
+
+        message = (
+            f"on_created callback for hook {_safe_part(hook_id)} raised "
+            f"{type(exc).__name__}; its message was withheld because it contains "
+            "the hook token"
+        )
+        sanitized: Exception
+        if isinstance(exc, RetryableError):
+            sanitized = RetryableError(message, retry_after=exc.retry_after)
+        elif isinstance(exc, FatalError):
+            sanitized = FatalError(message)
+        else:
+            sanitized = RuntimeError(message)
+        raise sanitized from None
 
 
 @dataclass
@@ -388,8 +457,11 @@ async def _deliver_hook_payload(
 
     # Check if hook was created
     if hook_created_event is None:
-        logger.warning(f"Hook not found: {hook_id} (run_id={run_id})")
-        raise HookNotFoundError(create_hook_token(run_id, hook_id))
+        ref = _redact(run_id, hook_id)
+        logger.warning(
+            f"Hook not found: {ref}", run_id=_safe_part(run_id), hook_id=_safe_part(hook_id)
+        )
+        raise HookNotFoundError(ref)
 
     # Check if already received (idempotency check)
     if hook_received_event is not None:

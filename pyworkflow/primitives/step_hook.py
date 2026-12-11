@@ -267,7 +267,9 @@ async def step_hook(
 
     # Call on_created callback if provided
     if on_created:
-        await on_created(token)
+        from pyworkflow.primitives.resume_hook import invoke_on_created
+
+        await invoke_on_created(on_created, token, hook_id)
 
     # Raise SuspensionSignal to suspend the step. For on_timeout="return",
     # carry the deadline so the runtime schedules a resume at expiry — without

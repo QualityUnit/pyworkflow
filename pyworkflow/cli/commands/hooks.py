@@ -636,7 +636,8 @@ async def resume_hook_cmd(
         # Resume the hook (operator path: by reference, no token needed)
         from pyworkflow.primitives.resume_hook import resume_hook_by_id
 
-        result = await resume_hook_by_id(hook.run_id, hook.hook_id, payload_data, storage=storage)
+        ref_run_id, ref_hook_id = parse_hook_token(token)
+        result = await resume_hook_by_id(ref_run_id, ref_hook_id, payload_data, storage=storage)
 
         # Output result
         if output == "json":

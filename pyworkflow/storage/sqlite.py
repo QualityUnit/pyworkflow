@@ -170,6 +170,13 @@ class SQLiteMigrationRunner(MigrationRunner):
         await self._db.commit()
 
 
+# Explicit column list for hook reads. The table is keyed (run_id, hook_id), so
+# its physical column order puts run_id first; _row_to_hook expects this order.
+_HOOK_COLUMNS = (
+    "hook_id, run_id, token, created_at, received_at, expires_at, status, payload, metadata"
+)
+
+
 class SQLiteStorageBackend(StorageBackend):
     """
     SQLite storage backend using aiosqlite for async operations.
@@ -938,13 +945,15 @@ class SQLiteStorageBackend(StorageBackend):
 
         if run_id:
             async with db.execute(
-                "SELECT * FROM hooks WHERE run_id = ? AND hook_id = ?",
+                f"SELECT {_HOOK_COLUMNS} FROM hooks WHERE run_id = ? AND hook_id = ?",
                 (run_id, hook_id),
             ) as cursor:
                 row = await cursor.fetchone()
         else:
             # Fallback: find any hook with this ID (may return wrong one if duplicates)
-            async with db.execute("SELECT * FROM hooks WHERE hook_id = ?", (hook_id,)) as cursor:
+            async with db.execute(
+                f"SELECT {_HOOK_COLUMNS} FROM hooks WHERE hook_id = ?", (hook_id,)
+            ) as cursor:
                 row = await cursor.fetchone()
 
         if not row:
@@ -956,7 +965,9 @@ class SQLiteStorageBackend(StorageBackend):
         """Retrieve a hook by its token."""
         db = self._ensure_connected()
 
-        async with db.execute("SELECT * FROM hooks WHERE token = ?", (token,)) as cursor:
+        async with db.execute(
+            f"SELECT {_HOOK_COLUMNS} FROM hooks WHERE token = ?", (token,)
+        ) as cursor:
             row = await cursor.fetchone()
 
         if not row:
@@ -1025,7 +1036,7 @@ class SQLiteStorageBackend(StorageBackend):
         params.extend([limit, offset])
 
         sql = f"""
-            SELECT * FROM hooks
+            SELECT {_HOOK_COLUMNS} FROM hooks
             {where_clause}
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?

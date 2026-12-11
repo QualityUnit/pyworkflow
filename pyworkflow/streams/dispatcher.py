@@ -158,6 +158,12 @@ async def _maybe_resume_stream_parent(
         # The link holds the parent's hook reference ("run_id:hook_id"), written
         # by pyworkflow itself, so resume by reference rather than by token.
         hook_run_id, hook_id = parse_hook_token(hook_ref)
+        if hook_run_id != parent_run_id:
+            logger.warning(
+                f"[_maybe_resume_stream_parent] parent link for {stream_run_id} names run "
+                f"{hook_run_id}, expected {parent_run_id}; not resuming"
+            )
+            return
         await resume_hook_by_id(hook_run_id, hook_id, {"aggregate": aggregate}, storage=storage)
         logger.info(
             f"[_maybe_resume_stream_parent] resumed parent {parent_run_id} "

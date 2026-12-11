@@ -328,6 +328,11 @@ def configure(
             stacklevel=2,
         )
 
+    if "allow_legacy_hook_tokens" in kwargs:
+        kwargs["allow_legacy_hook_tokens"] = _parse_bool(
+            kwargs["allow_legacy_hook_tokens"], "allow_legacy_hook_tokens"
+        )
+
     for key, value in kwargs.items():
         if hasattr(_config, key):
             setattr(_config, key, value)

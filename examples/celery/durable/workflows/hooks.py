@@ -33,6 +33,7 @@ Check workflow status:
 from pydantic import BaseModel
 
 from pyworkflow import define_hook, hook, step, workflow
+from pyworkflow.primitives.resume_hook import create_hook_token, parse_hook_token
 
 
 # --- Pydantic model for typed hook payload ---
@@ -86,10 +87,11 @@ async def simple_approval_workflow(order_id: str) -> dict:
     order = await prepare_order(order_id)
 
     async def on_hook_created(token: str):
-        """Called when hook is created - log the token for CLI use."""
-        print(f"[Hook] Created with token: {token}")
+        """Called when hook is created. Send the token to the approver; don't log it."""
+        ref = create_hook_token(*parse_hook_token(token))
+        print(f"[Hook] Created: {ref}")
         print(
-            f"[Hook] Resume with: pyworkflow hooks resume {token} --payload '{{\"approved\": true}}'"
+            f"[Hook] Resume with: pyworkflow hooks resume {ref} --payload '{{\"approved\": true}}'"
         )
 
     # Wait for external approval
@@ -121,11 +123,12 @@ async def approval_workflow(order_id: str) -> dict:
     order = await prepare_order(order_id)
 
     async def on_hook_created(token: str):
-        """Called when hook is created - log for CLI use."""
-        print(f"[Hook] Typed hook created with token: {token}")
+        """Called when hook is created. Send the token to the approver; don't log it."""
+        ref = create_hook_token(*parse_hook_token(token))
+        print(f"[Hook] Typed hook created: {ref}")
         print("[Hook] Run: pyworkflow hooks resume")
         print(
-            f'[Hook] Or:  pyworkflow hooks resume {token} --payload \'{{"approved": true, "reviewer": "admin@example.com"}}\''
+            f'[Hook] Or:  pyworkflow hooks resume {ref} --payload \'{{"approved": true, "reviewer": "admin@example.com"}}\''
         )
 
     # Wait for typed approval - payload validated against ApprovalPayload
@@ -159,7 +162,7 @@ async def multi_approval_workflow(order_id: str) -> dict:
 
     async def log_token(name: str):
         async def _log(token: str):
-            print(f"[Hook] {name} hook created: {token}")
+            print(f"[Hook] {name} hook created: {create_hook_token(*parse_hook_token(token))}")
 
         return _log
 

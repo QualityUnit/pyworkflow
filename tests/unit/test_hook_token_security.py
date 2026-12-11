@@ -566,3 +566,205 @@ class TestResumeHookById:
         await resume_hook_by_id(run_id, hook_id, {"amount": 1}, storage=storage)
         with pytest.raises(HookAlreadyReceivedError):
             await resume_hook_by_id(run_id, hook_id, {"amount": 2}, storage=storage)
+
+
+@pytest.fixture(params=BACKENDS)
+async def any_storage(request, tmp_path):
+    storage = await _make_storage(request.param, tmp_path)
+    configure(storage=storage, default_runtime="local", default_durable=True)
+    return storage
+
+
+async def _seed_hook(storage, run_id: str, hook_id: str, *, legacy: bool = False):
+    """Record a hook the way the old (legacy=True) or new code would."""
+    if await storage.get_run(run_id) is None:
+        await storage.create_run(
+            WorkflowRun(run_id=run_id, workflow_name="seed_wf", status=RunStatus.SUSPENDED)
+        )
+    token, digest = issue_hook_token(run_id, hook_id)
+    legacy_fields = {"token": create_hook_token(run_id, hook_id)}
+    fields = legacy_fields if legacy else {"token_hash": digest}
+    await storage.record_event(create_hook_created_event(run_id=run_id, hook_id=hook_id, **fields))
+    if await storage.get_hook(hook_id, run_id=run_id) is None:
+        await storage.create_hook(
+            Hook(hook_id=hook_id, run_id=run_id, token=fields.get("token", digest))
+        )
+    return token, digest
+
+
+class TestRejectionsNeverEchoTheSecret:
+    @pytest.mark.parametrize(
+        "variant", ["leading_space", "trailing_space", "url_encoded", "digest", "other_hook"]
+    )
+    async def test_near_miss_inputs(self, any_storage, captured_logs, variant):
+        from urllib.parse import quote
+
+        storage = any_storage
+        token, digest = await _seed_hook(storage, "run_one", "hook_stream:job_0")
+        await _seed_hook(storage, "run_one", "hook_other_1")
+        secret = split_hook_token(token)[2]
+        value = {
+            "leading_space": " " + token,
+            "trailing_space": token + " ",
+            "url_encoded": quote(token, safe=""),
+            "digest": digest,
+            "other_hook": f"run_one:hook_other_1:{secret}",
+        }[variant]
+
+        from pyworkflow import InvalidTokenError
+
+        with pytest.raises((HookNotFoundError, InvalidTokenError)) as exc_info:
+            await resume_hook(value, {}, storage=storage)
+        assert secret not in str(exc_info.value)
+        assert secret not in (getattr(exc_info.value, "token", "") or "")
+        assert secret not in captured_logs.getvalue()
+        events = await storage.get_events("run_one")
+        assert not [e for e in events if e.type == EventType.HOOK_RECEIVED]
+
+
+class TestMixedCreationHistory:
+    @pytest.mark.parametrize("legacy_first", [True, False])
+    @pytest.mark.parametrize("allow_legacy", [True, False])
+    async def test_hook_with_any_digest_requires_its_secret(
+        self, any_storage, legacy_first, allow_legacy
+    ):
+        """Duplicate creation by an old and a new worker: the secret is required."""
+        storage = any_storage
+        configure(allow_legacy_hook_tokens=allow_legacy)
+        if legacy_first:
+            await _seed_hook(storage, "run_mixed", "hook_a_1", legacy=True)
+        token, _ = await _seed_hook(storage, "run_mixed", "hook_a_1")
+        if not legacy_first:
+            await _seed_hook(storage, "run_mixed", "hook_a_1", legacy=True)
+
+        with pytest.raises(HookNotFoundError):
+            await resume_hook("run_mixed:hook_a_1", {}, storage=storage)
+        assert (await resume_hook(token, {}, storage=storage)).status == "resumed"
+
+    async def test_legacy_hook_name_ending_in_secret_shape(self, any_storage):
+        storage = any_storage
+        configure(allow_legacy_hook_tokens=True)
+        hook_id = "hook_name:pwhk_" + "Z" * 43
+        await _seed_hook(storage, "run_old", hook_id, legacy=True)
+        result = await resume_hook(f"run_old:{hook_id}", {}, storage=storage)
+        assert result.hook_id == hook_id
+
+
+class TestConfigureNormalizesFlag:
+    @pytest.mark.parametrize("value,expected", [("false", False), ("true", True), (False, False)])
+    def test_string_values(self, value, expected):
+        from pyworkflow.config import get_config
+
+        configure(allow_legacy_hook_tokens=value)
+        assert get_config().allow_legacy_hook_tokens is expected
+
+    def test_invalid_value(self):
+        with pytest.raises(ValueError):
+            configure(allow_legacy_hook_tokens="maybe")
+
+
+class TestOnCreatedFailure:
+    async def test_error_quoting_the_token_is_withheld(self, any_storage, captured_logs):
+        storage = any_storage
+        issued: list[str] = []
+
+        async def handoff(token: str) -> None:
+            issued.append(token)
+            raise RuntimeError(f"POST https://example.test/webhook/{token} failed: 502")
+
+        @workflow(name="token_sec_failing_handoff", durable=True)
+        async def failing() -> None:
+            await hook("notify", on_created=handoff)
+
+        with pytest.raises(Exception) as exc_info:
+            await start(failing)
+        (token,) = issued
+        secret = split_hook_token(token)[2]
+        run = await storage.get_run(split_hook_token(token)[0])
+        assert secret not in str(exc_info.value)
+        assert secret not in repr(run)
+        assert secret not in captured_logs.getvalue()
+        assert "withheld" in str(exc_info.value)
+
+    async def test_other_errors_propagate_unchanged(self):
+        from pyworkflow.primitives.resume_hook import invoke_on_created
+
+        class Boom(Exception):
+            pass
+
+        async def handoff(_token: str) -> None:
+            raise Boom("smtp down")
+
+        token, _ = issue_hook_token("run_1", "hook_x_1")
+        with pytest.raises(Boom, match="smtp down"):
+            await invoke_on_created(handoff, token, "hook_x_1")
+
+    async def test_retryable_error_keeps_retry_semantics(self):
+        from pyworkflow import RetryableError
+        from pyworkflow.primitives.resume_hook import invoke_on_created
+
+        token, _ = issue_hook_token("run_1", "hook_x_1")
+
+        async def handoff(t: str) -> None:
+            raise RetryableError(f"rate limited for {t}", retry_after=30)
+
+        with pytest.raises(RetryableError) as exc_info:
+            await invoke_on_created(handoff, token, "hook_x_1")
+        assert exc_info.value.retry_after == 30
+        assert split_hook_token(token)[2] not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None and exc_info.value.__suppress_context__
+
+
+class TestWaitForEvent:
+    async def test_replay_does_not_duplicate_and_needs_by_id(self, any_storage):
+        from pyworkflow import resume, resume_hook_by_id
+        from pyworkflow.context import get_context
+
+        storage = any_storage
+        configure(allow_legacy_hook_tokens=True)
+
+        @workflow(name="token_sec_wait_for_event", durable=True)
+        async def waiter():
+            return await get_context().wait_for_event("example", timeout=600)
+
+        run_id = await start(waiter)
+        await resume(run_id)
+        await resume(run_id)
+        created = [e for e in await storage.get_events(run_id) if e.type == EventType.HOOK_CREATED]
+        assert len(created) == 1
+        hook_id = created[0].data["hook_id"]
+        assert created[0].data.get("token_hash")
+
+        # Not a legacy hook: a secret-less token is refused even with the flag on.
+        with pytest.raises(HookNotFoundError):
+            await resume_hook(f"{run_id}:{hook_id}", {}, storage=storage)
+
+        await resume_hook_by_id(run_id, hook_id, {"v": 1}, storage=storage)
+        assert (await get_workflow_run(run_id)).status == RunStatus.COMPLETED
+
+
+class TestSqliteHookRecord:
+    async def test_ids_are_not_swapped(self, tmp_path):
+        storage = await _make_storage("sqlite", tmp_path)
+        await _seed_hook(storage, "run_a", "hook_b_1")
+        for record in [
+            await storage.get_hook("hook_b_1", run_id="run_a"),
+            await storage.get_hook("hook_b_1"),
+            *(await storage.list_hooks(run_id="run_a")),
+        ]:
+            assert (record.run_id, record.hook_id) == ("run_a", "hook_b_1")
+
+
+class TestDispatcherRunIdCheck:
+    async def test_link_for_another_run_is_ignored(self):
+        from pyworkflow.streams.dispatcher import _maybe_resume_stream_parent
+
+        storage = _StreamLinkStorage(("run_parent", "run_other:hook_stream:s_1"))
+        configure(storage=storage)
+        await self._seed(storage)
+        await _maybe_resume_stream_parent("my_stream", "srun_1", storage)
+        events = await storage.get_events("run_other")
+        assert not [e for e in events if e.type == EventType.HOOK_RECEIVED]
+
+    async def _seed(self, storage):
+        await _seed_hook(storage, "run_other", "hook_stream:s_1")

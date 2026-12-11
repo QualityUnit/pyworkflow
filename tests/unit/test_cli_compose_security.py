@@ -238,7 +238,10 @@ def test_generated_compose_refuses_to_start_without_env(tmp_path):
     (tmp_path / "docker-compose.yml").write_text(GENERATORS["postgres"]())
     result = _compose_config(tmp_path, "docker-compose.yml")
     assert result.returncode != 0
-    assert "PYWORKFLOW_REDIS_PASSWORD" in result.stderr
+    # Compose versions differ in which missing variable they report first.
+    missing = docker_manager.stack_secret_vars("postgres")
+    assert any(var in result.stderr for var in missing), result.stderr
+    assert "pyworkflow setup" in result.stderr
 
 
 # ---------------------------------------------------------------------------

@@ -15,9 +15,9 @@ RUN pip install --no-cache-dir --force-reinstall "/pyworkflow_source[all]"
 
 # Install dashboard-specific dependencies
 RUN pip install --no-cache-dir \
-    fastapi==0.109.0 \
-    uvicorn==0.27.0 \
-    pydantic-settings==2.0.0
+    fastapi==0.165.2 \
+    uvicorn==0.55.0 \
+    pydantic-settings==2.16.4
 
 # Copy dashboard backend code
 COPY dashboard/backend /app/dashboard

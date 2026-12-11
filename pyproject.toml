@@ -31,27 +31,33 @@ classifiers = [
 
 dependencies = [
     # Core dependencies
-    "celery>=5.3.0,<6.0.0",
-    "cloudpickle>=3.0.0",
-    "pydantic>=2.14.1,<3.0.0",
-    "loguru>=0.7.0",
+    # Celery/kombu 5.7.0 crash a prefork worker when the Redis broker restarts
+    # with a late-ack task in flight (second connection.close() after collect()
+    # -> kombu Redis restore_unacked -> connection.client is None). Hold at 5.6
+    # until a fixed release passes the broker-restart E2E. See PR #855.
+    "celery>=5.3.0,<5.7",
+    "kombu>=5.3.0,<5.7",
+    "cloudpickle>=3.1.3",
+    "pydantic>=2.14.4,<3.0.0",
+    "loguru>=0.8.0",
 
     # CLI dependencies
-    "click>=8.4.2",
+    "click>=8.5.1",
     "inquirerpy>=0.3.4; python_version < '4.0'",
 
     # Utilities
-    "httpx>=0.25.0",
+    "httpx>=0.29.0",
     "python-dateutil>=2.8.0",
-    "filelock>=4.2.4",
-    "pyyaml>=6.0.0",
-    "croniter>=6.2.4",
+    "filelock>=4.3.2",
+    "pyyaml>=6.0.4",
+    "croniter>=7.0.0",
+    "tzdata>=2025.2",  # zoneinfo data for schedule timezones; kombu 5.7 only ships it on Windows
 ]
 
 [project.optional-dependencies]
 # Storage backends
 redis = [
-    "redis>=8.1.0",
+    "redis>=8.2.0",
 ]
 
 sqlite = [
@@ -64,7 +70,7 @@ postgres = [
 
 # AWS runtime support
 aws = [
-    "aws-durable-execution-sdk-python>=2.0.1",
+    "aws-durable-execution-sdk-python>=3.0.2",
 ]
 dynamodb = [
     "aiobotocore>=3.9.2",
@@ -80,11 +86,11 @@ mysql = [
 
 # All storage backends
 all = [
-    "redis>=8.1.0",
+    "redis>=8.2.0",
     "aiosqlite>=0.19.0",
     "asyncpg>=0.32.0",
     "aiomysql>=0.2.0",
-    "aws-durable-execution-sdk-python>=2.0.1",
+    "aws-durable-execution-sdk-python>=3.0.2",
     "cassandra-driver>=3.30.1",
 ]
 
@@ -92,28 +98,28 @@ all = [
 dev = [
     # Testing
     "pytest>=9.1.1",
-    "pytest-asyncio>=0.21.0",
+    "pytest-asyncio>=1.5.0",
     "pytest-cov>=4.1.0",
     "pytest-celery>=0.0.0",
     "pytest-mock>=3.17.0",
-    "moto[dynamodb]>=5.2.4",  # AWS mocking for DynamoDB tests
+    "moto[dynamodb]>=5.2.6",  # AWS mocking for DynamoDB tests
 
     # Code quality
     "black>=26.10.1",
-    "ruff>=0.17.2",
+    "ruff>=0.17.6",
     "mypy>=2.4.0",
     "pre-commit>=4.7.0",
 
     # Type stubs
     "types-redis>=4.6.0",
-    "types-python-dateutil>=2.9.0.20261021",
-    "types-PyYAML>=6.0.12.20260906",
+    "types-python-dateutil>=2.9.0.20261122",
+    "types-PyYAML>=6.0.12.20261122",
 
     # Monitoring (optional)
     "flower>=2.2.0",  # Celery web UI
 
     # Include all storage backends for development
-    "redis>=8.1.0",
+    "redis>=8.2.0",
     "aiosqlite>=0.19.0",
     "asyncpg>=0.32.0",
 ]

@@ -18,6 +18,7 @@ from pyworkflow import config as pyworkflow_config
 from pyworkflow import workflow
 from pyworkflow.celery import scheduler as beat_scheduler
 from pyworkflow.celery.tasks import execute_scheduled_workflow_task
+from pyworkflow.primitives import schedule as schedule_primitives
 from pyworkflow.primitives.schedule import create_schedule, update_schedule
 from pyworkflow.scheduler import LocalScheduler
 from pyworkflow.scheduler import local as local_scheduler
@@ -93,13 +94,11 @@ async def test_stored_unmatchable_schedule_stops_and_does_not_block_others(
         def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
             return now if tz is None else now.astimezone(tz)
 
-    monkeypatch.setattr(local_scheduler, "datetime", Clock)
-    monkeypatch.setattr(schedule_utils, "datetime", Clock)
-    # Restore whatever config was active before, rather than resetting it.
-    monkeypatch.setattr(pyworkflow_config, "_config", pyworkflow_config._config)
-    monkeypatch.setattr(
-        pyworkflow_config, "_config_loaded_from_yaml", pyworkflow_config._config_loaded_from_yaml
-    )
+    for module in (local_scheduler, schedule_utils, schedule_primitives):
+        monkeypatch.setattr(module, "datetime", Clock)
+    # Install a fresh config; monkeypatch puts the previous one back untouched.
+    monkeypatch.setattr(pyworkflow_config, "_config", None)
+    monkeypatch.setattr(pyworkflow_config, "_config_loaded_from_yaml", False)
 
     storage = InMemoryStorageBackend()
     pyworkflow.configure(storage=storage, default_runtime="local")

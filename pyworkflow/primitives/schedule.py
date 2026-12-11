@@ -30,6 +30,7 @@ from typing import Any
 
 from loguru import logger
 
+from pyworkflow.core.exceptions import InvalidScheduleError
 from pyworkflow.core.registry import get_workflow
 from pyworkflow.serialization.encoder import serialize_args, serialize_kwargs
 from pyworkflow.storage.base import StorageBackend
@@ -57,7 +58,7 @@ def _first_run_time(spec: ScheduleSpec) -> datetime | None:
         return calculate_next_run_time(spec)
     nominal = calculate_next_run_time(dataclasses.replace(spec, end_at=None, jitter=None))
     if nominal is None:
-        raise ValueError(f"Cron expression has no future run time: {spec.cron}")
+        raise InvalidScheduleError(f"Cron expression has no future run time: {spec.cron}")
     return apply_jitter_and_end_at(spec, nominal)
 
 
@@ -124,14 +125,14 @@ async def create_schedule(
 
     # Validate spec
     if not spec.cron and not spec.interval and not spec.calendar:
-        raise ValueError("Schedule spec must have cron, interval, or calendar")
+        raise InvalidScheduleError("Schedule spec must have cron, interval, or calendar")
 
     # Validate cron expression if provided
     if spec.cron:
         from pyworkflow.utils.schedule import validate_cron_expression
 
         if not validate_cron_expression(spec.cron):
-            raise ValueError(f"Invalid cron expression: {spec.cron}")
+            raise InvalidScheduleError(f"Invalid cron expression: {spec.cron}")
 
     # Calculate first run time (rejects a cron with no future run)
     next_run_time = _first_run_time(spec)
@@ -262,7 +263,7 @@ async def update_schedule(
             from pyworkflow.utils.schedule import validate_cron_expression
 
             if not validate_cron_expression(spec.cron):
-                raise ValueError(f"Invalid cron expression: {spec.cron}")
+                raise InvalidScheduleError(f"Invalid cron expression: {spec.cron}")
         # Recalculate next run time (rejects a cron with no future run)
         next_run_time = _first_run_time(spec)
         schedule.spec = spec

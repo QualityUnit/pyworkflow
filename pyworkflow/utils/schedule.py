@@ -30,7 +30,7 @@ def calculate_next_run_time(
         now: Current time (defaults to now in spec's timezone)
 
     Returns:
-        Next run datetime (timezone-aware) or None if schedule has ended
+        Next run datetime in UTC, or None if the schedule has ended
 
     Examples:
         >>> spec = ScheduleSpec(cron="0 9 * * *")
@@ -80,26 +80,31 @@ def calculate_next_run_time(
 
 def apply_jitter_and_end_at(spec: ScheduleSpec, next_time: datetime) -> datetime | None:
     """
-    Add the spec's jitter to a nominal run time, then drop it if it falls on or
-    after the spec's end_at.
+    Turn a nominal run time into the stored one: convert it to UTC, drop it if
+    it falls on or after the spec's end_at, then add the spec's jitter.
+
+    Run times are returned in UTC so that storage backends which compare
+    serialized timestamps as strings, and comparisons around a DST fall-back
+    (where two local times share a wall-clock value), order them by instant.
 
     Returns:
-        The run time, or None if the schedule has ended by then.
+        The run time in UTC, or None if the schedule has ended by then.
     """
-    if spec.jitter:
-        jitter_seconds = parse_duration(spec.jitter)
-        jitter = random.randint(0, jitter_seconds)
-        # Add in UTC: aware arithmetic in a DST zone is wall-clock arithmetic,
-        # which would move a fall-back occurrence an hour back.
-        next_time = (next_time.astimezone(UTC) + timedelta(seconds=jitter)).astimezone(
-            next_time.tzinfo
-        )
+    next_time = next_time.astimezone(UTC)
 
+    end_at: datetime | None = None
     if spec.end_at:
         end_at = spec.end_at
         if end_at.tzinfo is None:
             end_at = end_at.replace(tzinfo=ZoneInfo(spec.timezone))
+        end_at = end_at.astimezone(UTC)
         if next_time >= end_at:
+            return None
+
+    if spec.jitter:
+        jitter_seconds = parse_duration(spec.jitter)
+        next_time = next_time + timedelta(seconds=random.randint(0, jitter_seconds))
+        if end_at is not None and next_time >= end_at:
             return None
 
     return next_time

@@ -25,7 +25,24 @@ from pyworkflow.cli.output.styles import (
 )
 from pyworkflow.cli.utils.async_helpers import async_command
 from pyworkflow.cli.utils.storage import create_storage
+from pyworkflow.primitives.resume_hook import create_hook_token, parse_hook_token
 from pyworkflow.storage.schemas import HookStatus
+
+# The CLI never shows hook tokens: only their digest is stored. It identifies
+# hooks by reference ("run_id:hook_id") instead. `hooks info` and `hooks resume`
+# accept a reference or a full token. Resuming from the CLI is an operator
+# action: whoever runs it already holds the storage credentials.
+
+
+def _hook_ref(hook: Any) -> str:
+    """Operator-facing hook reference (run_id:hook_id); not a resume token."""
+    return create_hook_token(hook.run_id, hook.hook_id)
+
+
+async def _get_hook_by_ref(storage: Any, ref: str) -> Any:
+    """Look a hook up by reference or token (any secret part is ignored)."""
+    run_id, hook_id = parse_hook_token(ref)
+    return await storage.get_hook(hook_id, run_id=run_id)
 
 
 @click.group(name="hooks")
@@ -42,7 +59,7 @@ def _build_hook_choices(hooks_list: list[Any]) -> list[dict[str, str]]:
         display = f"{name} - {hook.run_id}"
         if hook.expires_at:
             display += f" (expires: {hook.expires_at.strftime('%Y-%m-%d %H:%M')})"
-        choices.append({"name": display, "value": hook.token})
+        choices.append({"name": display, "value": _hook_ref(hook)})
     return choices
 
 
@@ -54,7 +71,7 @@ async def _select_pending_hook_async(storage: Any) -> str | None:
         storage: Storage backend
 
     Returns:
-        Selected hook token or None if cancelled
+        Selected hook reference or None if cancelled
     """
     hooks_list = await storage.list_hooks(status=HookStatus.PENDING)
 
@@ -275,7 +292,7 @@ async def list_hooks_cmd(
         if output == "json":
             data = [
                 {
-                    "token": hook.token,
+                    "token": _hook_ref(hook),
                     "hook_id": hook.hook_id,
                     "run_id": hook.run_id,
                     "name": hook.name,
@@ -289,13 +306,13 @@ async def list_hooks_cmd(
             format_json(data)
 
         elif output == "plain":
-            tokens = [hook.token for hook in hooks_list]
-            format_plain(tokens)
+            refs = [_hook_ref(hook) for hook in hooks_list]
+            format_plain(refs)
 
         else:  # table
             data = [
                 {
-                    "Token": hook.token,
+                    "Hook": _hook_ref(hook),
                     "Name": hook.name or "-",
                     "Status": hook.status.value,
                     "Run ID": hook.run_id,
@@ -310,7 +327,7 @@ async def list_hooks_cmd(
             ]
             format_table(
                 data,
-                ["Token", "Name", "Status", "Run ID", "Created", "Expires"],
+                ["Hook", "Name", "Status", "Run ID", "Created", "Expires"],
                 title="Hooks",
             )
 
@@ -330,7 +347,7 @@ async def hook_info_cmd(ctx: click.Context, token: str) -> None:
     Show hook details.
 
     Args:
-        TOKEN: Hook token (format: run_id:hook_id)
+        TOKEN: Hook reference (run_id:hook_id) or hook token
 
     Examples:
 
@@ -345,18 +362,18 @@ async def hook_info_cmd(ctx: click.Context, token: str) -> None:
     # Create storage backend
     storage = create_storage(storage_type, storage_path, config)
 
-    # Get hook by token
+    # Get hook by reference
     try:
-        hook = await storage.get_hook_by_token(token)
+        hook = await _get_hook_by_ref(storage, token)
 
         if not hook:
-            print_error(f"Hook not found: {token}")
+            print_error(f"Hook not found: {create_hook_token(*parse_hook_token(token))}")
             raise click.Abort()
 
         # Format output
         if output == "json":
             data = {
-                "token": hook.token,
+                "token": _hook_ref(hook),
                 "hook_id": hook.hook_id,
                 "run_id": hook.run_id,
                 "name": hook.name,
@@ -371,7 +388,7 @@ async def hook_info_cmd(ctx: click.Context, token: str) -> None:
 
         else:  # table or plain (use key-value format)
             data = {
-                "Token": hook.token,
+                "Hook": _hook_ref(hook),
                 "Hook ID": hook.hook_id,
                 "Run ID": hook.run_id,
                 "Name": hook.name or "-",
@@ -407,7 +424,7 @@ async def hook_info_cmd(ctx: click.Context, token: str) -> None:
                 except json.JSONDecodeError:
                     data["Schema Fields"] = "Invalid schema"
 
-            format_key_value(data, title=f"Hook: {token}")
+            format_key_value(data, title=f"Hook: {_hook_ref(hook)}")
 
     except click.Abort:
         raise
@@ -457,7 +474,7 @@ async def hooks_by_run_cmd(ctx: click.Context, run_id: str) -> None:
                 "hook_count": len(hooks_list),
                 "hooks": [
                     {
-                        "token": hook.token,
+                        "token": _hook_ref(hook),
                         "hook_id": hook.hook_id,
                         "name": hook.name,
                         "status": hook.status.value,
@@ -487,7 +504,7 @@ async def hooks_by_run_cmd(ctx: click.Context, run_id: str) -> None:
                 }.get(hook.status.value, "")
 
                 print(f"{Colors.bold(f'{i}. {hook.name or hook.hook_id}')}")
-                print(f"   Token: {hook.token}")
+                print(f"   Hook: {_hook_ref(hook)}")
                 print(f"   Status: {status_color}{hook.status.value}{RESET}")
                 print(
                     f"   Created: {hook.created_at.strftime('%Y-%m-%d %H:%M:%S') if hook.created_at else '-'}"
@@ -555,8 +572,12 @@ async def resume_hook_cmd(
     1. Select a pending hook from the list
     2. Enter values for each payload field (based on schema)
 
+    This is an operator action: it resumes the hook by reference
+    (run_id:hook_id) using the configured storage credentials, without the
+    hook's token. A full hook token is accepted too.
+
     Args:
-        TOKEN: Hook token (optional, will prompt if not provided)
+        TOKEN: Hook reference or token (optional, will prompt if not provided)
 
     Examples:
 
@@ -587,9 +608,9 @@ async def resume_hook_cmd(
                 raise click.Abort()
 
         # Get hook details (for schema)
-        hook = await storage.get_hook_by_token(token)
+        hook = await _get_hook_by_ref(storage, token)
         if not hook:
-            print_error(f"Hook not found: {token}")
+            print_error(f"Hook not found: {create_hook_token(*parse_hook_token(token))}")
             raise click.Abort()
 
         if hook.status != HookStatus.PENDING:
@@ -612,10 +633,11 @@ async def resume_hook_cmd(
             payload_data = await _prompt_for_payload_async(hook)
             print()  # Add spacing after prompts
 
-        # Resume the hook
-        from pyworkflow.primitives.resume_hook import resume_hook
+        # Resume the hook (operator path: by reference, no token needed)
+        from pyworkflow.primitives.resume_hook import resume_hook_by_id
 
-        result = await resume_hook(token, payload_data, storage=storage)
+        ref_run_id, ref_hook_id = parse_hook_token(token)
+        result = await resume_hook_by_id(ref_run_id, ref_hook_id, payload_data, storage=storage)
 
         # Output result
         if output == "json":

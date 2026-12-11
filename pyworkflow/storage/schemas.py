@@ -251,6 +251,8 @@ class Hook:
 
     hook_id: str
     run_id: str
+    # Digest of the hook token ("sha256:<hex>"); the raw token is never stored.
+    # Hooks created by earlier releases hold the legacy "run_id:hook_id" string.
     token: str
     url: str = ""  # Optional webhook URL
     status: HookStatus = HookStatus.PENDING

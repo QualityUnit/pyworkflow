@@ -227,15 +227,19 @@ class TestStepHookInlineSuspension:
         from pyworkflow import configure, reset_config, start
         from pyworkflow.core.step import step
         from pyworkflow.core.workflow import workflow
-        from pyworkflow.primitives.resume_hook import create_hook_token, resume_hook
+        from pyworkflow.primitives.resume_hook import resume_hook
         from pyworkflow.primitives.step_hook import step_hook
         from pyworkflow.serialization.decoder import deserialize_args
 
         reset_config()
+        tokens: list[str] = []
+
+        async def capture(token: str) -> None:
+            tokens.append(token)
 
         @step(name="inline_review_step")
         async def review_step():
-            feedback = await step_hook("review")
+            feedback = await step_hook("review", on_created=capture)
             return {"feedback": feedback}
 
         @workflow(name="inline_review_workflow")
@@ -261,10 +265,8 @@ class TestStepHookInlineSuspension:
 
             # Deliver the external answer. resume_hook() drives the local runtime
             # to resume the workflow synchronously.
-            token = create_hook_token(
-                run_id, step_hook_id(_generate_step_id("inline_review_step", (), {}), "review", 0)
-            )
-            await resume_hook(token, {"approved": True}, storage=storage)
+            assert len(tokens) == 1
+            await resume_hook(tokens[0], {"approved": True}, storage=storage)
 
             # The run must now be COMPLETE and carry the payload returned by step_hook().
             run = await storage.get_run(run_id)
@@ -407,16 +409,20 @@ class TestStepHookInlineSuspension:
         from pyworkflow.core.step import _generate_step_id, step
         from pyworkflow.core.workflow import workflow
         from pyworkflow.engine.events import EventType
-        from pyworkflow.primitives.resume_hook import create_hook_token, resume_hook
+        from pyworkflow.primitives.resume_hook import resume_hook
         from pyworkflow.primitives.step_hook import step_hook
         from pyworkflow.serialization.decoder import deserialize_args
 
         reset_config()
+        tokens: list[str] = []
+
+        async def capture(token: str) -> None:
+            tokens.append(token)
 
         @step(name="two_round_step")
         async def review_step():
-            first = await step_hook("round_one")
-            second = await step_hook("round_two")
+            first = await step_hook("round_one", on_created=capture)
+            second = await step_hook("round_two", on_created=capture)
             return {"first": first, "second": second}
 
         @workflow(name="two_round_workflow")
@@ -432,25 +438,13 @@ class TestStepHookInlineSuspension:
             assert (await storage.get_run(run_id)).status == RunStatus.SUSPENDED
 
             # Answer round one -> local runtime resumes -> suspends on round two.
-            await resume_hook(
-                create_hook_token(
-                    run_id,
-                    step_hook_id(_generate_step_id("two_round_step", (), {}), "round_one", 0),
-                ),
-                {"n": 1},
-                storage=storage,
-            )
+            assert len(tokens) == 1
+            await resume_hook(tokens[0], {"n": 1}, storage=storage)
             assert (await storage.get_run(run_id)).status == RunStatus.SUSPENDED
 
             # Answer round two -> run completes.
-            await resume_hook(
-                create_hook_token(
-                    run_id,
-                    step_hook_id(_generate_step_id("two_round_step", (), {}), "round_two", 1),
-                ),
-                {"n": 2},
-                storage=storage,
-            )
+            assert len(tokens) == 2
+            await resume_hook(tokens[1], {"n": 2}, storage=storage)
             run = await storage.get_run(run_id)
             assert run.status == RunStatus.COMPLETED, (
                 f"two-round run should be COMPLETED, got {run.status}"

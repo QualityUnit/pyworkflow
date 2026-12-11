@@ -360,10 +360,11 @@ async def step_hook(
         else:
             timeout_seconds = int(timeout)
 
-    # Create the hook token
-    from pyworkflow.primitives.resume_hook import create_hook_token
+    # Mint the hook token. Only its digest is persisted; the token itself goes
+    # to on_created and nowhere else.
+    from pyworkflow.primitives.resume_hook import issue_hook_token
 
-    token = create_hook_token(ctx.run_id, hook_id)
+    token, token_hash = issue_hook_token(ctx.run_id, hook_id)
 
     # Record HOOK_CREATED event
     from pyworkflow.engine.events import create_hook_created_event
@@ -371,7 +372,7 @@ async def step_hook(
     hook_event = create_hook_created_event(
         run_id=ctx.run_id,
         hook_id=hook_id,
-        token=token,
+        token_hash=token_hash,
         timeout_seconds=timeout_seconds,
         name=name,
     )
@@ -387,7 +388,7 @@ async def step_hook(
         hook_id=hook_id,
         run_id=ctx.run_id,
         name=name,
-        token=token,
+        token=token_hash,
         status=HookStatus.PENDING,
         payload_schema=payload_schema.__name__ if payload_schema else None,
     )
@@ -400,13 +401,14 @@ async def step_hook(
         f"Step hook created: '{name}'",
         run_id=ctx.run_id,
         hook_id=hook_id,
-        token=token,
         step_run_id=step_run_id,
     )
 
     # Call on_created callback if provided
     if on_created:
-        await on_created(token)
+        from pyworkflow.primitives.resume_hook import invoke_on_created
+
+        await invoke_on_created(on_created, token, hook_id)
 
     # Raise SuspensionSignal to suspend the step. For on_timeout="return",
     # carry the deadline so the runtime schedules a resume at expiry — without

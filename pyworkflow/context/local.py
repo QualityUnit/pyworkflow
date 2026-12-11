@@ -903,6 +903,10 @@ class LocalContext(WorkflowContext):
 
         Returns:
             Event payload
+
+        The event's hook has no token for third parties: it is resumed with
+        ``resume_hook_by_id(run_id, hook_id, payload)``. Use ``hook()`` with
+        ``on_created`` when a token must be handed out.
         """
         if not self._durable:
             raise NotImplementedError("wait_for_event requires durable mode with storage")
@@ -914,6 +918,11 @@ class LocalContext(WorkflowContext):
         if hook_id in self._hook_results:
             logger.debug(f"[replay] Hook {hook_id} already received")
             return self._hook_results[hook_id]
+
+        # Already created on an earlier execution: re-suspend without recording
+        # it again.
+        if hook_id in self._pending_hooks:
+            raise SuspensionSignal(reason=f"hook:{hook_id}", hook_id=hook_id)
 
         # Record hook created and suspend
         await self._record_hook_created(hook_id, event_name, timeout)
@@ -932,20 +941,41 @@ class LocalContext(WorkflowContext):
     async def _record_hook_created(
         self, hook_id: str, event_name: str, timeout: str | int | None
     ) -> None:
-        """Record hook created event."""
+        """Record hook created event (and hook record) for wait_for_event()."""
         from pyworkflow.engine.events import create_hook_created_event
+        from pyworkflow.primitives.resume_hook import issue_hook_token
+        from pyworkflow.storage.schemas import Hook
 
         timeout_seconds = None
         if timeout:
             timeout_seconds = parse_duration(timeout) if isinstance(timeout, str) else int(timeout)
+
+        # The token is never handed out, but recording its digest marks this as
+        # a hook that requires a secret, so a secret-less token never resumes it.
+        _token, token_hash = issue_hook_token(self._run_id, hook_id)
 
         event = create_hook_created_event(
             run_id=self._run_id,
             hook_id=hook_id,
             hook_name=event_name,
             timeout_seconds=timeout_seconds,
+            token_hash=token_hash,
         )
         await self._get_storage().record_event(event)
+        await self._get_storage().create_hook(
+            Hook(
+                hook_id=hook_id,
+                run_id=self._run_id,
+                token=token_hash,
+                name=event_name,
+                expires_at=(
+                    datetime.now(UTC) + timedelta(seconds=timeout_seconds)
+                    if timeout_seconds
+                    else None
+                ),
+            )
+        )
+        self._pending_hooks[hook_id] = {"token_hash": token_hash, "name": event_name}
 
     async def hook(
         self,
@@ -959,7 +989,8 @@ class LocalContext(WorkflowContext):
         Wait for an external event (webhook, approval, callback).
 
         In durable mode:
-        - Generates hook_id and composite token (run_id:hook_id)
+        - Generates a deterministic hook_id and, on first creation only, a token
+          with a random secret (only its digest is stored)
         - Checks if already received (replay mode)
         - Records HOOK_CREATED event (idempotency checked via events)
         - Calls on_created callback with token (if provided)
@@ -971,7 +1002,8 @@ class LocalContext(WorkflowContext):
         Args:
             name: Human-readable name for the hook
             timeout: Optional timeout in seconds
-            on_created: Optional async callback called with token when hook is created
+            on_created: Optional async callback called with token when hook is created.
+                It runs once per hook; replays do not call it again or mint a new token.
             payload_schema: Optional Pydantic model class for payload validation
             on_received: Optional callback called with raw payload when hook is received.
                 The callback result is persisted as a HOOK_PROCESSED event and returned.
@@ -1032,18 +1064,16 @@ class LocalContext(WorkflowContext):
         # This prevents duplicate hook creation when workflow resumes
         if hook_id in self._pending_hooks:
             logger.debug(f"[replay] Hook {hook_id} already pending, re-suspending")
-            pending_data = self._pending_hooks[hook_id]
-            actual_token = pending_data.get("token")
             raise SuspensionSignal(
                 reason=f"hook:{hook_id}",
                 hook_id=hook_id,
-                token=actual_token,
             )
 
-        # Generate composite token: run_id:hook_id
-        from pyworkflow.primitives.resume_hook import create_hook_token
+        # Mint the hook token. This is the only place it exists in clear: it
+        # goes to on_created, and only its digest is persisted.
+        from pyworkflow.primitives.resume_hook import issue_hook_token
 
-        actual_token = create_hook_token(self._run_id, hook_id)
+        actual_token, token_hash = issue_hook_token(self._run_id, hook_id)
 
         # Calculate expiration time
         expires_at = None
@@ -1060,7 +1090,7 @@ class LocalContext(WorkflowContext):
             run_id=self._run_id,
             hook_id=hook_id,
             hook_name=name,
-            token=actual_token,
+            token_hash=token_hash,
             timeout_seconds=timeout,
             expires_at=expires_at,
         )
@@ -1077,7 +1107,7 @@ class LocalContext(WorkflowContext):
         hook_record = Hook(
             hook_id=hook_id,
             run_id=self._run_id,
-            token=actual_token,
+            token=token_hash,
             name=name,
             expires_at=expires_at,
             payload_schema=schema_json,
@@ -1086,26 +1116,26 @@ class LocalContext(WorkflowContext):
 
         # Track pending hook locally
         self._pending_hooks[hook_id] = {
-            "token": actual_token,
+            "token_hash": token_hash,
             "name": name,
             "expires_at": expires_at.isoformat() if expires_at else None,
         }
 
         # Call on_created callback if provided (before suspension)
         if on_created is not None:
-            await on_created(actual_token)
+            from pyworkflow.primitives.resume_hook import invoke_on_created
+
+            await invoke_on_created(on_created, actual_token, hook_id)
 
         logger.info(
             f"Waiting for hook: {name}",
             run_id=self._run_id,
             hook_id=hook_id,
-            token=actual_token,
         )
 
         raise SuspensionSignal(
             reason=f"hook:{hook_id}",
             hook_id=hook_id,
-            token=actual_token,
         )
 
     # =========================================================================

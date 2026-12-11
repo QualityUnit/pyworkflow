@@ -126,7 +126,12 @@ from pyworkflow.primitives.child_workflow import start_child_workflow
 from pyworkflow.primitives.continue_as_new import continue_as_new
 from pyworkflow.primitives.define_hook import TypedHook, define_hook
 from pyworkflow.primitives.hooks import hook
-from pyworkflow.primitives.resume_hook import ResumeResult, resume_hook
+from pyworkflow.primitives.resume_hook import (
+    ResumeResult,
+    parse_hook_token,
+    resume_hook,
+    resume_hook_by_id,
+)
 from pyworkflow.primitives.schedule import (
     backfill_schedule,
     create_schedule,
@@ -224,6 +229,8 @@ __all__ = [
     "define_hook",
     "TypedHook",
     "resume_hook",
+    "resume_hook_by_id",
+    "parse_hook_token",
     "ResumeResult",
     "shield",
     "continue_as_new",

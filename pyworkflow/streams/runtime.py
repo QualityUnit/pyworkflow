@@ -227,16 +227,23 @@ async def run_stream_workflow(
     parent_run_id = get_context().run_id
 
     async def _on_created(token: str) -> None:
-        # Persist (parent_run_id, hook_token) on every subscription for this
+        # Persist (parent_run_id, hook reference) on every subscription for this
         # stream run, then re-check the aggregate. If the dispatcher already
         # drove the stream to terminal between our aggregate check above and
         # the hook creation, we self-resume so we don't deadlock.
+        #
+        # The link stores the hook reference "run_id:hook_id", not the token:
+        # the token's secret must not be persisted. The dispatcher is trusted
+        # server-side code and resumes the hook by reference.
+        from pyworkflow.primitives.resume_hook import create_hook_token, parse_hook_token
+
+        hook_ref = create_hook_token(*parse_hook_token(token))
         try:
             await storage.set_stream_parent_link(
                 stream_id=stream_name,
                 stream_run_id=stream_run_id,
                 parent_run_id=parent_run_id,
-                parent_hook_token=token,
+                parent_hook_token=hook_ref,
             )
         except Exception as e:  # noqa: BLE001
             logger.error(f"[run_stream_workflow] failed to persist parent link: {e}")

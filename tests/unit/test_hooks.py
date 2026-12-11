@@ -29,9 +29,13 @@ from pyworkflow import (
 from pyworkflow.engine.events import create_hook_created_event, create_hook_received_event
 from pyworkflow.primitives.resume_hook import (
     create_hook_token,
+    issue_hook_token,
     parse_hook_token,
 )
 from pyworkflow.storage.memory import InMemoryStorageBackend
+
+# A real token for hook "hook_123" in run "run_456", as hook() would mint it.
+TOKEN, TOKEN_HASH = issue_hook_token("run_456", "hook_123")
 
 
 class TestHookPrimitive:
@@ -302,7 +306,7 @@ class TestResumeHook:
             run_id="run_456",
             hook_id="hook_123",
             hook_name="approval",
-            token="run_456:hook_123",
+            token_hash=TOKEN_HASH,
         )
         await storage.record_event(event)
 
@@ -315,7 +319,7 @@ class TestResumeHook:
         await storage.record_event(received_event)
 
         with pytest.raises(HookAlreadyReceivedError):
-            await resume_hook("run_456:hook_123", {"data": "test"}, storage=storage)
+            await resume_hook(TOKEN, {"data": "test"}, storage=storage)
 
     @pytest.mark.asyncio
     async def test_resume_hook_expired(self):
@@ -338,13 +342,13 @@ class TestResumeHook:
             run_id="run_456",
             hook_id="hook_123",
             hook_name="approval",
-            token="run_456:hook_123",
+            token_hash=TOKEN_HASH,
             expires_at=past_time,
         )
         await storage.record_event(event)
 
         with pytest.raises(HookExpiredError):
-            await resume_hook("run_456:hook_123", {"data": "test"}, storage=storage)
+            await resume_hook(TOKEN, {"data": "test"}, storage=storage)
 
     @pytest.mark.asyncio
     async def test_resume_hook_success(self):
@@ -366,12 +370,12 @@ class TestResumeHook:
             run_id="run_456",
             hook_id="hook_123",
             hook_name="approval",
-            token="run_456:hook_123",
+            token_hash=TOKEN_HASH,
         )
         await storage.record_event(event)
 
         # Resume the hook using composite token
-        result = await resume_hook("run_456:hook_123", {"approved": True}, storage=storage)
+        result = await resume_hook(TOKEN, {"approved": True}, storage=storage)
 
         assert isinstance(result, ResumeResult)
         assert result.run_id == "run_456"
@@ -405,13 +409,13 @@ class TestResumeHook:
             run_id="run_456",
             hook_id="hook_123",
             hook_name="approval",
-            token="run_456:hook_123",
+            token_hash=TOKEN_HASH,
             expires_at=future_time,
         )
         await storage.record_event(event)
 
         # Should succeed
-        result = await resume_hook("run_456:hook_123", {"approved": True}, storage=storage)
+        result = await resume_hook(TOKEN, {"approved": True}, storage=storage)
         assert result.status == "resumed"
 
     @pytest.mark.asyncio

@@ -705,6 +705,7 @@ class TestFileStorageLongHookIds:
         from pyworkflow import configure, reset_config, resume_hook, start
         from pyworkflow.core.step import step
         from pyworkflow.core.workflow import workflow
+        from pyworkflow.primitives.resume_hook import hash_hook_token, parse_hook_token
         from pyworkflow.serialization.decoder import deserialize_args
         from pyworkflow.storage.file import FileStorageBackend
         from pyworkflow.storage.schemas import HookStatus
@@ -729,12 +730,13 @@ class TestFileStorageLongHookIds:
             configure(storage=storage)
             run_id = await start(wf, durable=True, storage=storage)
             assert (await storage.get_run(run_id)).status == RunStatus.SUSPENDED
-            hook_id = tokens[0].split(":", 1)[1]
+            _, hook_id = parse_hook_token(tokens[0])
 
             hook = await storage.get_hook(hook_id, run_id)
             assert hook is not None and hook.hook_id == hook_id
             assert (await storage.get_hook(hook_id)).hook_id == hook_id
-            assert (await storage.get_hook_by_token(tokens[0])).hook_id == hook_id
+            digest = hash_hook_token(tokens[0])
+            assert (await storage.get_hook_by_token(digest)).hook_id == hook_id
             assert [h.hook_id for h in await storage.list_hooks(run_id=run_id)] == [hook_id]
 
             await resume_hook(tokens[0], {"ok": True}, storage=storage)

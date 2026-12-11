@@ -444,19 +444,23 @@ class TestStepResultReplay:
         async def api_step() -> dict:
             return API_RESPONSE
 
+        tokens: list[str] = []
+
+        async def capture(token: str) -> None:
+            tokens.append(token)
+
         @workflow_decorator(name="serialization_replay_wf", durable=True)
         async def replay_wf() -> str:
             response = await api_step()
-            await hook("next_message", timeout="1h")
+            await hook("next_message", timeout="1h", on_created=capture)
             seen.append(response)
             return "done"
 
         run_id = await start(replay_wf)
         assert (await get_workflow_run(run_id)).status == RunStatus.SUSPENDED
-        events = await storage.get_events(run_id)
-        token = next(e for e in events if e.type == EventType.HOOK_CREATED).data["token"]
+        assert len(tokens) == 1
 
-        await resume_hook(token, {"message": "go on"})
+        await resume_hook(tokens[0], {"message": "go on"})
 
         run = await get_workflow_run(run_id)
         assert run.status == RunStatus.COMPLETED, run.error

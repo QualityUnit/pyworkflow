@@ -51,7 +51,7 @@ Workflow Execution
 │ await hook(...)   │
 └───────┬───────────┘
         │
-        ├─── 1. Generate token (run_id:hook_id)
+        ├─── 1. Generate token (run_id:hook_id:<secret>)
         │
         ├─── 2. Record hook_created event
         │
@@ -206,27 +206,31 @@ async def simple_approval(order_id: str):
 # List all pending hooks
 pyworkflow hooks list --status pending
 
-# View hook details
-pyworkflow hooks info <token>
+# View hook details (by hook reference run_id:hook_id, or by token)
+pyworkflow hooks info <hook>
 
 # Resume interactively (TypedHook only - prompts for fields)
 pyworkflow hooks resume
 
 # Resume with explicit payload
-pyworkflow hooks resume <token> --payload '{"approved": true, "reviewer": "admin"}'
+pyworkflow hooks resume <hook> --payload '{"approved": true, "reviewer": "admin"}'
 
 # Resume with payload from file
-pyworkflow hooks resume <token> --payload-file approval.json
+pyworkflow hooks resume <hook> --payload-file approval.json
 ```
+
+The CLI identifies hooks by reference (`run_id:hook_id`) and never prints tokens.
+Resuming from the CLI is an operator action: it uses the configured storage
+credentials and does not need the hook's token.
 
 ### Programmatically
 
 ```python
 from pyworkflow import resume_hook
 
-# Resume a hook with payload
+# Resume a hook with the token the workflow received in on_created
 result = await resume_hook(
-    token="run_abc123:hook_manager_approval_1",
+    token=token,
     payload={"approved": True, "reviewer": "admin@example.com"},
 )
 
@@ -236,17 +240,61 @@ else:
     print(f"Failed: {result.error}")
 ```
 
+### Resuming by ID from your own authorized code
+
+If your application authorizes the request itself, for example it looked the run
+up from the signed-in user's session, it can resume a hook of that run without
+the token:
+
+```python
+from pyworkflow import resume_hook_by_id
+
+run_id = session.run_id  # from your own database, never from the request
+await resume_hook_by_id(run_id, hook_id, payload)
+```
+
+This skips the token check, so the `run_id` must come from trusted server-side
+state. For webhooks and links you hand to third parties, use `resume_hook()`
+with the token.
+
 ### Token Format
 
-Tokens are composite identifiers in the format `run_id:hook_id`:
+A hook token is a bearer credential: whoever holds it can resume the hook. Each
+hook gets its own random secret when it is created:
 
 ```
-run_abc123:hook_manager_approval_1
-└────┬────┘ └─────────┬──────────┘
-  run_id         hook_id
+run_abc123:hook_manager_approval_1:pwhk_<43 random characters>
+└────┬────┘ └─────────┬──────────┘ └─────────────┬────────────┘
+  run_id         hook_id                  secret
 ```
 
-This self-describing format allows the system to route the resumption to the correct workflow run.
+- The run ID and hook ID route the token to the right workflow run. They are not
+  secret, and a token built from them alone is rejected.
+- `resume_hook()` checks the token against a SHA-256 digest of it in constant
+  time. Only the digest is stored, in the `hook.created` event and the hook
+  record. The token itself is never stored or logged.
+- The token is passed to `on_created` once, when the hook is created. Replays
+  do not call `on_created` again and do not mint a new token, so the token you
+  sent out stays valid until the hook is resumed or expires.
+- Treat the token like a password: send it only to the party that should
+  answer the hook, and do not log it.
+
+### Upgrading: hooks created by earlier releases
+
+Hooks created before tokens carried a secret have tokens of the form
+`run_id:hook_id`. By default, `resume_hook()` rejects them. To let runs that
+were already waiting on such hooks finish after an upgrade, enable
+`allow_legacy_hook_tokens` on every process that calls `resume_hook()`:
+
+```python
+pyworkflow.configure(allow_legacy_hook_tokens=True)
+```
+
+or set `PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS=true` (or `allow_legacy_hook_tokens: true`
+in `pyworkflow.config.yaml`). The option applies only to hooks that were created
+without a secret; hooks created by the current release always require their
+token. Turn it off once those hooks have been resumed or have expired.
+`pyworkflow hooks resume` can resume such hooks without the option.
 
 ## Configuration Options
 
@@ -291,6 +339,18 @@ approval = await approval_hook(
     timeout="7d",
     on_created=notify_approver,
 )
+```
+
+The token is a secret: send it only to whoever is allowed to answer the hook.
+When you need the run id or hook id on its own, for example to show it in a UI
+or to call `resume_hook_by_id`, use `parse_hook_token` instead of splitting the
+token yourself. Hook ids can contain `:`, and the result never includes the
+secret part:
+
+```python
+from pyworkflow import parse_hook_token
+
+run_id, hook_id = parse_hook_token(token)
 ```
 
 ## Use Cases

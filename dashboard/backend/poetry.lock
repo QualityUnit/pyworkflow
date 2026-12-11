@@ -770,7 +770,7 @@ cli = ["click (>=5.0)"]
 
 [[package]]
 name = "pyworkflow-engine"
-version = "0.4.0"
+version = "0.4.2"
 description = "A Python implementation of durable, event-sourced workflows inspired by Vercel Workflow"
 optional = false
 python-versions = ">=3.11"

@@ -178,7 +178,7 @@ class Signal:
     published_at: datetime
     sequence: int | None              # Per-stream ordering, assigned by storage
     source_run_id: str | None         # run_id of the workflow that called emit()
-    stream_run_id: str | None         # Scoping key for this stream run
+    stream_run_id: str | None         # Stream run this signal is scoped to (None = unscoped)
     metadata: dict[str, Any]
 ```
 
@@ -206,7 +206,7 @@ async def fulfillment():
     await terminate()
 ```
 
-`emit()` automatically picks up the current `stream_run_id` from context, so signals stay scoped to the same run unless you pass an explicit override.
+`emit()` automatically picks up the current `stream_run_id` from context (in the lifecycle function and in `on_signal` callbacks), so signals stay scoped to the same run unless you pass an explicit `stream_run_id=...`. A signal is only ever delivered to subscriptions of its own stream run; to reach every stream run, pass `broadcast=True`. See [Stream-Run Isolation](/concepts/stream-workflows#stream-run-isolation).
 
 ## The `StreamStepContext` (for `on_signal` callbacks)
 
@@ -220,6 +220,8 @@ When you pass a custom `on_signal=...`, the callback receives `(signal, ctx)` wh
 | `await ctx.cancel(reason=None)` | Cancel the step (terminal, with a reason). |
 
 `ctx` also exposes `ctx.status`, `ctx.run_id`, and `ctx.stream_id` for inspection.
+
+The callback runs inside the receiving step's stream run: an `emit()` from `on_signal` without an explicit `stream_run_id` is delivered only within that stream run.
 
 ```python
 async def cancel_on_kill(signal, ctx):

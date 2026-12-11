@@ -78,7 +78,7 @@ class StreamConsumer:
         """Scan for due scheduled signals and emit them."""
         from datetime import UTC, datetime
 
-        from pyworkflow.streams.emit import emit
+        from pyworkflow.streams.emit import emit_with_scope
 
         fetch = getattr(self._storage, "fetch_due_scheduled_signals", None)
         mark = getattr(self._storage, "mark_scheduled_signal_delivered", None)
@@ -92,7 +92,9 @@ class StreamConsumer:
 
         for row in due:
             try:
-                await emit(
+                # The scope was fixed when the signal was scheduled; never
+                # let the consumer's own context widen or change it.
+                await emit_with_scope(
                     stream_id=row["stream_id"],
                     signal_type=row["signal_type"],
                     payload=row.get("payload") or {},
@@ -111,6 +113,7 @@ class StreamConsumer:
     async def _process_pending_signals(self) -> None:
         """Process any pending signals for subscribed steps."""
         from pyworkflow.streams.dispatcher import dispatch_signal
+        from pyworkflow.streams.scope import normalize_stream_run_id, same_scope
         from pyworkflow.streams.signal import Signal
 
         # Get all active streams
@@ -130,9 +133,15 @@ class StreamConsumer:
             # Get pending signals for each subscription
             for sub in subscriptions:
                 step_run_id = sub["step_run_id"]
+                scope = normalize_stream_run_id(sub.get("stream_run_id"))
                 pending = await self._storage.get_pending_signals(stream_id, step_run_id)
 
                 for sig_data in pending:
+                    # Pending rows span every stream run on the stream; only
+                    # redeliver the ones in this subscription's scope, and
+                    # keep that scope on the redelivered signal.
+                    if not same_scope(sig_data.get("stream_run_id"), scope):
+                        continue
                     signal = Signal(
                         signal_id=sig_data["signal_id"],
                         stream_id=sig_data["stream_id"],
@@ -140,6 +149,7 @@ class StreamConsumer:
                         payload=sig_data["payload"],
                         sequence=sig_data.get("sequence"),
                         source_run_id=sig_data.get("source_run_id"),
+                        stream_run_id=scope,
                         metadata=sig_data.get("metadata", {}),
                     )
                     await dispatch_signal(signal, self._storage)

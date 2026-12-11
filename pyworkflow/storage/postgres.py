@@ -24,7 +24,8 @@ import asyncpg
 from loguru import logger
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID as _UNSCOPED_STREAM_RUN_ID
+from pyworkflow.storage.base import StorageBackend, scope_from_storage
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -1917,10 +1918,10 @@ class PostgresStorageBackend(StorageBackend):
         pool = await self._get_pool()
         now = datetime.now(UTC)
         # stream_run_id is part of the signals PK and cannot be NULL.
-        # Coerce missing values to a sentinel so legacy emit() callers
-        # (which never passed stream_run_id) keep working.
+        # Store unscoped signals under a placeholder; readers map it back
+        # to "unscoped" (pyworkflow.streams.scope.normalize_stream_run_id).
         if not stream_run_id:
-            stream_run_id = "__none__"
+            stream_run_id = _UNSCOPED_STREAM_RUN_ID
 
         async with pool.acquire() as conn:
             # Get next sequence number (scoped per stream_run_id)
@@ -1979,7 +1980,7 @@ class PostgresStorageBackend(StorageBackend):
                 "published_at": row["published_at"].isoformat() if row["published_at"] else None,
                 "sequence": row["sequence"],
                 "source_run_id": row["source_run_id"],
-                "stream_run_id": row.get("stream_run_id"),
+                "stream_run_id": scope_from_storage(row.get("stream_run_id")),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows
@@ -2064,7 +2065,7 @@ class PostgresStorageBackend(StorageBackend):
                 "published_at": (row["published_at"].isoformat() if row["published_at"] else None),
                 "sequence": row["sequence"],
                 "source_run_id": row["source_run_id"],
-                "stream_run_id": row.get("stream_run_id"),
+                "stream_run_id": scope_from_storage(row.get("stream_run_id")),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows
@@ -2083,25 +2084,112 @@ class PostgresStorageBackend(StorageBackend):
         signal_types: list[str],
         stream_run_id: str | None = None,
     ) -> None:
-        """Register a stream step's subscription to signal types."""
+        """Register a stream step's subscription to signal types.
+
+        A subscription added to an existing stream run inherits that run's
+        owner. Re-registering an existing ``(stream_id, step_run_id)`` that
+        belongs to another stream run changes nothing.
+        """
         pool = await self._get_pool()
 
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            owner: Any = None
+            if stream_run_id is not None:
+                await self._lock_stream_run(conn, stream_id, stream_run_id)
+                owner = await conn.fetchrow(
+                    """
+                    SELECT parent_run_id, parent_hook_token
+                      FROM stream_subscriptions
+                     WHERE stream_id = $1 AND stream_run_id = $2
+                       AND parent_run_id IS NOT NULL
+                     ORDER BY step_run_id
+                     LIMIT 1
+                    """,
+                    stream_id,
+                    stream_run_id,
+                )
             await conn.execute(
                 """
                 INSERT INTO stream_subscriptions
-                    (stream_id, step_run_id, signal_types, status, stream_run_id, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
+                    (stream_id, step_run_id, signal_types, status, stream_run_id,
+                     parent_run_id, parent_hook_token, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 ON CONFLICT (stream_id, step_run_id)
-                DO UPDATE SET signal_types = $3, status = $4, stream_run_id = $5
+                DO UPDATE SET signal_types = $3, status = $4
+                 WHERE stream_subscriptions.stream_run_id IS NOT DISTINCT FROM $5
                 """,
                 stream_id,
                 step_run_id,
                 json.dumps(signal_types),
                 "waiting",
                 stream_run_id,
+                owner["parent_run_id"] if owner else None,
+                owner["parent_hook_token"] if owner else None,
                 datetime.now(UTC),
             )
+
+    @staticmethod
+    async def _lock_stream_run(conn: Any, stream_id: str, stream_run_id: str) -> None:
+        """Serialize ownership-relevant writes of one stream run (transaction-scoped)."""
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            stream_id,
+            stream_run_id,
+        )
+
+    @staticmethod
+    async def _stream_run_owner(conn: Any, stream_id: str, stream_run_id: str) -> str | None:
+        row = await conn.fetchrow(
+            """
+            SELECT parent_run_id
+              FROM stream_subscriptions
+             WHERE stream_id = $1 AND stream_run_id = $2
+               AND parent_run_id IS NOT NULL
+             ORDER BY step_run_id
+             LIMIT 1
+            """,
+            stream_id,
+            stream_run_id,
+        )
+        return row["parent_run_id"] if row else None
+
+    async def create_stream_run(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+        subscriptions: list[tuple[str, list[str]]],
+    ) -> tuple[str | None, bool]:
+        """Atomically create a stream run's subscriptions, owned by ``parent_run_id``."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn, conn.transaction():
+            await self._lock_stream_run(conn, stream_id, stream_run_id)
+            exists = await conn.fetchval(
+                "SELECT 1 FROM stream_subscriptions WHERE stream_id = $1 AND stream_run_id = $2 "
+                "LIMIT 1",
+                stream_id,
+                stream_run_id,
+            )
+            if exists:
+                return await self._stream_run_owner(conn, stream_id, stream_run_id), False
+            now = datetime.now(UTC)
+            for step_run_id, signal_types in subscriptions:
+                await conn.execute(
+                    """
+                    INSERT INTO stream_subscriptions
+                        (stream_id, step_run_id, signal_types, status, stream_run_id,
+                         parent_run_id, created_at)
+                    VALUES ($1, $2, $3, 'waiting', $4, $5, $6)
+                    ON CONFLICT (stream_id, step_run_id) DO NOTHING
+                    """,
+                    stream_id,
+                    step_run_id,
+                    json.dumps(signal_types),
+                    stream_run_id,
+                    parent_run_id,
+                    now,
+                )
+            return parent_run_id, True
 
     async def set_subscription_result(
         self,
@@ -2132,9 +2220,19 @@ class PostgresStorageBackend(StorageBackend):
     ) -> None:
         """Record (parent_run_id, parent_hook_token) on every subscription
         for this stream run so the dispatcher can call resume_hook() when
-        the stream reaches a terminal aggregate state."""
+        the stream reaches a terminal aggregate state.
+
+        Does nothing if another run owns the stream run."""
         pool = await self._get_pool()
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            await self._lock_stream_run(conn, stream_id, stream_run_id)
+            owner = await self._stream_run_owner(conn, stream_id, stream_run_id)
+            if owner is not None and owner != parent_run_id:
+                logger.warning(
+                    f"[set_stream_parent_link] stream run {stream_run_id!r} of {stream_id!r} "
+                    f"is owned by another run; link from {parent_run_id} ignored"
+                )
+                return
             await conn.execute(
                 """
                 UPDATE stream_subscriptions
@@ -2161,6 +2259,7 @@ class PostgresStorageBackend(StorageBackend):
                   FROM stream_subscriptions
                  WHERE stream_id = $1 AND stream_run_id = $2
                    AND parent_run_id IS NOT NULL
+                 ORDER BY step_run_id
                  LIMIT 1
                 """,
                 stream_id,
@@ -2169,6 +2268,50 @@ class PostgresStorageBackend(StorageBackend):
             if row and row["parent_run_id"] and row["parent_hook_token"]:
                 return (row["parent_run_id"], row["parent_hook_token"])
             return None
+
+    async def set_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+    ) -> str | None:
+        """Claim a stream run for a @workflow run (first writer wins).
+
+        Claims serialize on a per-stream-run advisory lock. An existing owner
+        is kept, and subscriptions that have none yet are given it, so the
+        stream run never has two owners.
+        """
+        pool = await self._get_pool()
+        async with pool.acquire() as conn, conn.transaction():
+            await self._lock_stream_run(conn, stream_id, stream_run_id)
+            owner = await self._stream_run_owner(conn, stream_id, stream_run_id)
+            if owner is None:
+                owner = parent_run_id
+            result = await conn.execute(
+                """
+                UPDATE stream_subscriptions
+                   SET parent_run_id = $3
+                 WHERE stream_id = $1 AND stream_run_id = $2
+                   AND parent_run_id IS NULL
+                """,
+                stream_id,
+                stream_run_id,
+                owner,
+            )
+            if owner == parent_run_id and result == "UPDATE 0":
+                # Nothing claimed now; report the recorded owner (if any).
+                return await self._stream_run_owner(conn, stream_id, stream_run_id)
+            return owner
+
+    async def get_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+    ) -> str | None:
+        """Return the @workflow run that owns a stream run, if recorded."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            return await self._stream_run_owner(conn, stream_id, stream_run_id)
 
     async def get_subscription_states(
         self,
@@ -2205,7 +2348,7 @@ class PostgresStorageBackend(StorageBackend):
                 "stream_id": row["stream_id"],
                 "step_run_id": row["step_run_id"],
                 "status": row["status"],
-                "stream_run_id": row["stream_run_id"],
+                "stream_run_id": scope_from_storage(row["stream_run_id"]),
                 "result": json.loads(row["result"]) if row["result"] else None,
             }
             for row in rows
@@ -2270,7 +2413,7 @@ class PostgresStorageBackend(StorageBackend):
                 "signal_type": row["signal_type"],
                 "payload": json.loads(row["payload"]) if row["payload"] else {},
                 "due_at": row["due_at"],
-                "stream_run_id": row["stream_run_id"],
+                "stream_run_id": scope_from_storage(row["stream_run_id"]),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows
@@ -2298,7 +2441,7 @@ class PostgresStorageBackend(StorageBackend):
             if stream_run_id is not None:
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1 AND status IN ('waiting', 'suspended')
                       AND stream_run_id = $2
@@ -2307,13 +2450,16 @@ class PostgresStorageBackend(StorageBackend):
                     stream_run_id,
                 )
             else:
+                # Unscoped signals only match unscoped subscriptions.
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1 AND status IN ('waiting', 'suspended')
+                      AND (stream_run_id IS NULL OR stream_run_id = $2)
                     """,
                     stream_id,
+                    _UNSCOPED_STREAM_RUN_ID,
                 )
 
         result = []
@@ -2327,6 +2473,7 @@ class PostgresStorageBackend(StorageBackend):
                         "signal_types": signal_types,
                         "status": row["status"],
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                        "stream_run_id": scope_from_storage(row["stream_run_id"]),
                     }
                 )
         return result
@@ -2344,7 +2491,7 @@ class PostgresStorageBackend(StorageBackend):
             if stream_run_id is not None:
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1 AND stream_run_id = $2
                     """,
@@ -2352,13 +2499,16 @@ class PostgresStorageBackend(StorageBackend):
                     stream_run_id,
                 )
             else:
+                # Unscoped signals only match unscoped subscriptions.
                 rows = await conn.fetch(
                     """
-                    SELECT stream_id, step_run_id, signal_types, status, created_at
+                    SELECT stream_id, step_run_id, signal_types, status, created_at, stream_run_id
                     FROM stream_subscriptions
                     WHERE stream_id = $1
+                      AND (stream_run_id IS NULL OR stream_run_id = $2)
                     """,
                     stream_id,
+                    _UNSCOPED_STREAM_RUN_ID,
                 )
 
         result = []
@@ -2372,6 +2522,7 @@ class PostgresStorageBackend(StorageBackend):
                         "signal_types": signal_types,
                         "status": row["status"],
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                        "stream_run_id": scope_from_storage(row["stream_run_id"]),
                     }
                 )
         return result
@@ -2465,7 +2616,7 @@ class PostgresStorageBackend(StorageBackend):
                 "published_at": row["published_at"].isoformat() if row["published_at"] else None,
                 "sequence": row["sequence"],
                 "source_run_id": row["source_run_id"],
-                "stream_run_id": row.get("stream_run_id"),
+                "stream_run_id": scope_from_storage(row.get("stream_run_id")),
                 "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
             }
             for row in rows

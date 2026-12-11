@@ -20,6 +20,21 @@ from pyworkflow.storage.schemas import (
     WorkflowRun,
 )
 
+# Value stored in a NOT NULL ``signals.stream_run_id`` column for a signal
+# published without a stream-run scope. It always means "unscoped".
+UNSCOPED_STREAM_RUN_ID = "__none__"
+
+
+def scope_from_storage(value: Any) -> str | None:
+    """Map a stored ``stream_run_id`` to its API value (``None`` = unscoped).
+
+    Backends call this on every ``stream_run_id`` they return so the
+    ``UNSCOPED_STREAM_RUN_ID`` placeholder never leaks to callers.
+    """
+    if value is None or value == "" or value == UNSCOPED_STREAM_RUN_ID:
+        return None
+    return str(value)
+
 
 class StorageBackend(ABC):
     """
@@ -32,6 +47,13 @@ class StorageBackend(ABC):
 
     All methods are async to support both sync and async backends.
     """
+
+    #: Whether the backend stores ``stream_run_id`` on stream subscriptions
+    #: and can therefore keep stream runs isolated. Backends that set this to
+    #: ``False`` only support unscoped streams: they refuse scoped
+    #: subscriptions, and ``emit(..., broadcast=True)`` publishes a single
+    #: unscoped signal on them.
+    supports_scoped_stream_subscriptions: bool = True
 
     # Workflow Run Operations
 
@@ -864,9 +886,18 @@ class StorageBackend(ABC):
             stream_id: Stream identifier
             step_run_id: The stream step's run ID
             signal_types: List of signal types to subscribe to
+            stream_run_id: Stream run the subscription belongs to, or ``None``
+                for an unscoped subscription. Backends must persist it: it
+                is the isolation boundary between stream runs. Registering an
+                existing ``(stream_id, step_run_id)`` again must keep the
+                subscription's original scope, and must change nothing if
+                that subscription belongs to a different stream run. A
+                subscription added to a stream run that already has an owner
+                (see :meth:`set_stream_parent_run_id`) belongs to that owner.
 
         Raises:
-            NotImplementedError: If backend doesn't support streams
+            NotImplementedError: If backend doesn't support streams, or (for a
+                non-``None`` ``stream_run_id``) cannot persist the scope.
         """
         raise NotImplementedError("This storage backend does not support streams")
 
@@ -879,12 +910,18 @@ class StorageBackend(ABC):
         """
         Get step_run_ids waiting for a specific signal type on a stream.
 
+        Scope is matched exactly: a ``stream_run_id`` returns only that stream
+        run's subscriptions, and ``None`` returns only unscoped subscriptions
+        (never "all stream runs").
+
         Args:
             stream_id: Stream identifier
             signal_type: Signal type to match
+            stream_run_id: Stream run scope (``None`` = unscoped only)
 
         Returns:
-            List of dicts with step subscription info
+            List of dicts with step subscription info, each including its
+            ``stream_run_id`` (callers drop rows outside the requested scope)
 
         Raises:
             NotImplementedError: If backend doesn't support streams
@@ -905,12 +942,16 @@ class StorageBackend(ABC):
         running, etc.).  Used to avoid creating duplicate subscriptions
         when a step is currently executing.
 
+        Scope is matched exactly, as in :meth:`get_waiting_steps`.
+
         Args:
             stream_id: Stream identifier
             signal_type: Signal type to match
+            stream_run_id: Stream run scope (``None`` = unscoped only)
 
         Returns:
-            List of dicts with step subscription info
+            List of dicts with step subscription info, each including its
+            ``stream_run_id``
         """
         raise NotImplementedError("This storage backend does not support streams")
 
@@ -940,7 +981,11 @@ class StorageBackend(ABC):
         reaches a terminal aggregate state.
 
         ``parent_hook_token`` holds the parent hook's reference
-        (``run_id:hook_id``), never a hook token with its secret."""
+        (``run_id:hook_id``), never a hook token with its secret.
+
+        Must not change the owner of a stream run that another
+        ``parent_run_id`` has already claimed (see
+        :meth:`set_stream_parent_run_id`)."""
         raise NotImplementedError("This storage backend does not support streams")
 
     async def get_stream_parent_link(
@@ -949,6 +994,66 @@ class StorageBackend(ABC):
         stream_run_id: str,
     ) -> tuple[str, str] | None:
         """Return the (parent_run_id, parent_hook_token) recorded for a stream run."""
+        raise NotImplementedError("This storage backend does not support streams")
+
+    async def create_stream_run(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+        subscriptions: list[tuple[str, list[str]]],
+    ) -> tuple[str | None, bool]:
+        """Atomically create a stream run, owned by ``parent_run_id``.
+
+        If the stream run has no subscriptions yet, registers one waiting
+        subscription per ``(step_run_id, signal_types)`` already owned by
+        ``parent_run_id``, so no signal can be dispatched into the stream run
+        before its owner is recorded. If it already has subscriptions,
+        creates nothing.
+
+        Returns:
+            ``(owner, created)``: the stream run's owner after the call
+            (``None`` if an existing stream run has none recorded) and
+            whether this call created the stream run.
+
+        Optional: without it, ``run_stream_workflow`` registers the
+        subscriptions and then claims the stream run in two steps.
+        """
+        raise NotImplementedError("This storage backend does not support streams")
+
+    async def set_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+        parent_run_id: str,
+    ) -> str | None:
+        """Claim a stream run for the @workflow run that drives it.
+
+        Written by ``run_stream_workflow`` after the stream run's
+        subscriptions exist and before the stream body runs (the hook token
+        for :meth:`set_stream_parent_link` does not exist yet). The
+        dispatcher runs the stream run's steps under this identity.
+
+        First writer wins: the owner is set atomically only if none is
+        recorded yet, and is never changed afterwards.
+
+        Returns:
+            The owner recorded for the stream run after the claim (equal to
+            ``parent_run_id`` if the claim succeeded or was already held),
+            or ``None`` if nothing could be recorded (no subscriptions).
+
+        Optional: backends that don't implement it make steps run under
+        their own ``step_run_id``.
+        """
+        raise NotImplementedError("This storage backend does not support streams")
+
+    async def get_stream_parent_run_id(
+        self,
+        stream_id: str,
+        stream_run_id: str,
+    ) -> str | None:
+        """Return the @workflow run that owns a stream run, if recorded
+        (by :meth:`set_stream_parent_run_id` or :meth:`set_stream_parent_link`)."""
         raise NotImplementedError("This storage backend does not support streams")
 
     async def update_subscription_status(
@@ -990,10 +1095,13 @@ class StorageBackend(ABC):
 
         Args:
             stream_id: Stream identifier
-            stream_run_id: Optional stream run scope
+            stream_run_id: Stream run scope; matched exactly. ``None`` returns
+                every subscription on the stream across all stream runs
+                (used to enumerate stream runs for an explicit broadcast).
 
         Returns:
-            List of dicts with at least ``step_run_id`` and ``status`` keys.
+            List of dicts with at least ``step_run_id``, ``status`` and
+            ``stream_run_id`` keys.
         """
         raise NotImplementedError("This storage backend does not support streams")
 
@@ -1021,6 +1129,10 @@ class StorageBackend(ABC):
     ) -> list[dict]:
         """
         Get signals that arrived for a step but haven't been acknowledged.
+
+        Returns unacknowledged signals of the step's subscribed types on the
+        whole stream, including other stream runs; every row carries its
+        ``stream_run_id`` and callers must keep only the step's own scope.
 
         Args:
             stream_id: Stream identifier

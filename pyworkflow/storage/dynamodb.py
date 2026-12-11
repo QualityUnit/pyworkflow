@@ -18,7 +18,7 @@ from aiobotocore.session import get_session
 from botocore.exceptions import ClientError
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import StorageBackend, scope_from_storage
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -1706,7 +1706,7 @@ class DynamoDBStorageBackend(StorageBackend):
                         "published_at": item["published_at"],
                         "sequence": int(item["sequence"]),
                         "source_run_id": item.get("source_run_id") or None,
-                        "stream_run_id": item.get("stream_run_id") or None,
+                        "stream_run_id": scope_from_storage(item.get("stream_run_id")),
                         "metadata": json.loads(item.get("metadata", "{}")),
                     }
                 )
@@ -1719,24 +1719,44 @@ class DynamoDBStorageBackend(StorageBackend):
         signal_types: list[str],
         stream_run_id: str | None = None,
     ) -> None:
-        """Register a stream step's subscription to signal types."""
+        """Register a stream step's subscription to signal types.
+
+        Re-registering a subscription that belongs to another stream run
+        changes nothing.
+        """
+        if stream_run_id is None:
+            same_scope: dict[str, Any] = {
+                "ConditionExpression": "attribute_not_exists(PK) OR attribute_not_exists(stream_run_id)"
+            }
+        else:
+            same_scope = {
+                "ConditionExpression": "attribute_not_exists(PK) OR stream_run_id = :scope",
+                "ExpressionAttributeValues": {":scope": {"S": stream_run_id}},
+            }
         async with self._get_client() as client:
             now = datetime.now(UTC).isoformat()
-            await client.put_item(
-                TableName=self.table_name,
-                Item=self._dict_to_item(
-                    {
-                        "PK": f"STREAMSUB#{stream_id}",
-                        "SK": f"STEP#{step_run_id}",
-                        "entity_type": "subscription",
-                        "stream_id": stream_id,
-                        "step_run_id": step_run_id,
-                        "signal_types": json.dumps(signal_types),
-                        "status": "waiting",
-                        "created_at": now,
-                    }
-                ),
-            )
+            try:
+                await client.put_item(
+                    TableName=self.table_name,
+                    Item=self._dict_to_item(
+                        {
+                            "PK": f"STREAMSUB#{stream_id}",
+                            "SK": f"STEP#{step_run_id}",
+                            "entity_type": "subscription",
+                            "stream_id": stream_id,
+                            "step_run_id": step_run_id,
+                            "signal_types": json.dumps(signal_types),
+                            "status": "waiting",
+                            # Omitted (unscoped) when None.
+                            "stream_run_id": stream_run_id,
+                            "created_at": now,
+                        }
+                    ),
+                    **same_scope,
+                )
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
 
     async def get_waiting_steps(
         self,
@@ -1760,6 +1780,11 @@ class DynamoDBStorageBackend(StorageBackend):
                 item = self._item_to_dict(item_raw)
                 if item.get("status") != "waiting":
                     continue
+                # Exact scope match: None selects unscoped subscriptions only.
+                # Items written before scopes were stored count as unscoped.
+                item_scope = item.get("stream_run_id") or None
+                if item_scope != stream_run_id:
+                    continue
                 types = json.loads(item.get("signal_types", "[]"))
                 if signal_type in types:
                     result.append(
@@ -1769,6 +1794,7 @@ class DynamoDBStorageBackend(StorageBackend):
                             "signal_types": types,
                             "status": item["status"],
                             "created_at": item["created_at"],
+                            "stream_run_id": item_scope,
                         }
                     )
             return result
@@ -1875,6 +1901,7 @@ class DynamoDBStorageBackend(StorageBackend):
                             "published_at": item["published_at"],
                             "sequence": int(item["sequence"]),
                             "source_run_id": item.get("source_run_id") or None,
+                            "stream_run_id": scope_from_storage(item.get("stream_run_id")),
                             "metadata": json.loads(item.get("metadata", "{}")),
                         }
                     )

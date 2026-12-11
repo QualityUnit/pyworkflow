@@ -17,7 +17,7 @@ from typing import Any
 import aiosqlite
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend, scope_from_storage
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -39,6 +39,13 @@ RUN_SUMMARY_COLUMNS = (
     "error, idempotency_key, max_duration, recovery_attempts, max_recovery_attempts, "
     "recover_on_worker_loss, parent_run_id, nesting_depth, continued_from_run_id, "
     "continued_to_run_id"
+)
+
+
+_SCOPED_SUBSCRIPTIONS_UNSUPPORTED = (
+    "{backend} does not persist stream_run_id on stream subscriptions, so it cannot keep "
+    "stream runs isolated. Only unscoped streams are supported on this backend; use the "
+    "PostgreSQL/Citus backend for stream workflows."
 )
 
 
@@ -184,6 +191,9 @@ class SQLiteStorageBackend(StorageBackend):
     All workflow data is stored in a single SQLite database file with proper
     indexes for efficient querying.
     """
+
+    # Subscriptions do not persist stream_run_id: unscoped streams only.
+    supports_scoped_stream_subscriptions = False
 
     def __init__(self, db_path: str = "./pyworkflow_data/pyworkflow.db"):
         """
@@ -1516,6 +1526,10 @@ class SQLiteStorageBackend(StorageBackend):
     ) -> int:
         """Publish a signal to a stream."""
         db = self._ensure_connected()
+        # stream_run_id is part of the signals primary key and cannot be NULL;
+        # unscoped signals are stored under a placeholder (read back as unscoped).
+        if not stream_run_id:
+            stream_run_id = UNSCOPED_STREAM_RUN_ID
         now = datetime.now(UTC).isoformat()
 
         # Get next sequence number (scoped per stream_run_id)
@@ -1576,7 +1590,7 @@ class SQLiteStorageBackend(StorageBackend):
                 "published_at": row[4],
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows
@@ -1644,7 +1658,7 @@ class SQLiteStorageBackend(StorageBackend):
                 "published_at": row[4],
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows
@@ -1663,6 +1677,10 @@ class SQLiteStorageBackend(StorageBackend):
         stream_run_id: str | None = None,
     ) -> None:
         """Register a stream step's subscription to signal types."""
+        if stream_run_id is not None:
+            raise NotImplementedError(
+                _SCOPED_SUBSCRIPTIONS_UNSUPPORTED.format(backend=type(self).__name__)
+            )
         db = self._ensure_connected()
         now = datetime.now(UTC).isoformat()
 
@@ -1692,6 +1710,10 @@ class SQLiteStorageBackend(StorageBackend):
         stream_run_id: str | None = None,
     ) -> list[dict]:
         """Get step_run_ids waiting for a specific signal type on a stream."""
+        if stream_run_id is not None:
+            # Subscriptions here are all unscoped (see register_stream_subscription),
+            # so none of them belongs to a stream run.
+            return []
         db = self._ensure_connected()
 
         async with db.execute(
@@ -1803,7 +1825,7 @@ class SQLiteStorageBackend(StorageBackend):
                 "published_at": row[4],
                 "sequence": row[5],
                 "source_run_id": row[6],
-                "stream_run_id": row[7],
+                "stream_run_id": scope_from_storage(row[7]),
                 "metadata": json.loads(row[8]) if row[8] else {},
             }
             for row in rows

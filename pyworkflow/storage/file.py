@@ -30,7 +30,7 @@ from pathlib import Path
 from filelock import FileLock
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.base import StorageBackend, scope_from_storage
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -1247,6 +1247,8 @@ class FileStorageBackend(StorageBackend):
                 signals = json.loads(content)
                 filtered = [s for s in signals if s.get("sequence", 0) >= after_sequence]
                 filtered.sort(key=lambda s: s.get("sequence", 0))
+                for sig in filtered:
+                    sig["stream_run_id"] = scope_from_storage(sig.get("stream_run_id"))
                 return filtered[:limit]
 
         return await asyncio.to_thread(_read)
@@ -1265,11 +1267,17 @@ class FileStorageBackend(StorageBackend):
 
         def _write() -> None:
             with lock:
+                if sub_file.exists() and sub_file.read_text().strip():
+                    existing = json.loads(sub_file.read_text())
+                    if existing.get("stream_run_id") != stream_run_id:
+                        # Never moves to, or is reset by, another stream run.
+                        return
                 sub_data = {
                     "stream_id": stream_id,
                     "step_run_id": step_run_id,
                     "signal_types": signal_types,
                     "status": "waiting",
+                    "stream_run_id": stream_run_id,
                     "created_at": datetime.now(UTC).isoformat(),
                 }
                 sub_file.write_text(json.dumps(sub_data, indent=2))
@@ -1291,7 +1299,12 @@ class FileStorageBackend(StorageBackend):
                 if not content.strip():
                     continue
                 sub = json.loads(content)
+                # Exact scope match: None selects unscoped subscriptions only.
+                # Files written before scopes were stored count as unscoped.
+                if sub.get("stream_run_id") != stream_run_id:
+                    continue
                 if sub.get("status") == "waiting" and signal_type in sub.get("signal_types", []):
+                    sub.setdefault("stream_run_id", None)
                     result.append(sub)
             return result
 
@@ -1377,6 +1390,7 @@ class FileStorageBackend(StorageBackend):
                     continue
                 ack_file = self.acknowledgments_dir / f"{sig['signal_id']}__{step_run_id}.json"
                 if not ack_file.exists():
+                    sig["stream_run_id"] = scope_from_storage(sig.get("stream_run_id"))
                     pending.append(sig)
 
             pending.sort(key=lambda s: s.get("sequence", 0))

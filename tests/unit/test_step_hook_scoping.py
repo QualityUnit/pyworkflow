@@ -471,6 +471,32 @@ class TestStepHookIdScoping:
         assert second.value.data["hook_id"] != first_id
 
     @pytest.mark.asyncio
+    async def test_answer_not_preceded_by_its_hook_is_ignored(self):
+        """Only an answer recorded after the hook was created is returned."""
+        from pyworkflow.primitives.step_hook import step_hook_id
+
+        storage = InMemoryStorageBackend()
+        run_id = "scope_orphan_answer"
+        await _new_run(storage, run_id)
+        hook_id = step_hook_id("step_orphan_1", "approve", 0)
+        await storage.record_event(
+            create_hook_received_event(run_id=run_id, hook_id=hook_id, payload=serialize("early"))
+        )
+        async with _in_step(storage, run_id, "step_orphan_1"):
+            with pytest.raises(SuspensionSignal) as exc:
+                await step_hook("approve")
+        assert exc.value.data["hook_id"] == hook_id
+        # Re-execution after the hook exists still ignores the earlier answer.
+        async with _in_step(storage, run_id, "step_orphan_1"):
+            with pytest.raises(SuspensionSignal):
+                await step_hook("approve")
+        await storage.record_event(
+            create_hook_received_event(run_id=run_id, hook_id=hook_id, payload=serialize("real"))
+        )
+        async with _in_step(storage, run_id, "step_orphan_1"):
+            assert await step_hook("approve") == "real"
+
+    @pytest.mark.asyncio
     async def test_hook_created_event_records_the_step(self):
         storage = InMemoryStorageBackend()
         run_id = "scope_event"

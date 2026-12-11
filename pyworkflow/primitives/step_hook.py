@@ -110,7 +110,13 @@ def _legacy_hook_belongs_to_step(
 
 
 def _find_hook_events(events: Iterable[Event], hook_id: str) -> tuple[Event | None, Event | None]:
-    """Return the (HOOK_RECEIVED, HOOK_CREATED) events recorded for ``hook_id``."""
+    """
+    Return the (HOOK_RECEIVED, HOOK_CREATED) events recorded for ``hook_id``.
+
+    ``events`` is in log order. An answer counts only if it was recorded after
+    the hook was created, as resume_hook() guarantees; anything else in the log
+    under the same id is ignored.
+    """
     hook_received = None
     hook_created = None
     for event in events:
@@ -118,7 +124,7 @@ def _find_hook_events(events: Iterable[Event], hook_id: str) -> tuple[Event | No
             continue
         if event.type == EventType.HOOK_CREATED:
             hook_created = event
-        elif event.type == EventType.HOOK_RECEIVED:
+        elif event.type == EventType.HOOK_RECEIVED and hook_created is not None:
             hook_received = event
     return hook_received, hook_created
 
@@ -218,7 +224,7 @@ async def step_hook(
     events = await storage.get_events(ctx.run_id)
     hook_received, hook_created_event = _find_hook_events(events, hook_id)
 
-    if hook_created_event is None and hook_received is None:
+    if hook_created_event is None:
         # A step suspended by an older worker waits on a hook with the legacy
         # id. Keep using that hook, but only if it provably belongs to this step.
         legacy_id = _legacy_step_hook_id(name, hook_index)

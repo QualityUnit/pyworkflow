@@ -6,7 +6,7 @@ Uses croniter for cron expression parsing.
 """
 
 import random
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from croniter import CroniterBadDateError, CroniterError, croniter
@@ -30,7 +30,7 @@ def calculate_next_run_time(
         now: Current time (defaults to now in spec's timezone)
 
     Returns:
-        Next run datetime in UTC, or None if the schedule has ended
+        Next run datetime (timezone-aware) or None if schedule has ended
 
     Examples:
         >>> spec = ScheduleSpec(cron="0 9 * * *")
@@ -80,24 +80,18 @@ def calculate_next_run_time(
 
 def apply_jitter_and_end_at(spec: ScheduleSpec, next_time: datetime) -> datetime | None:
     """
-    Turn a nominal run time into the stored one: convert it to UTC, drop it if
-    it falls on or after the spec's end_at, then add the spec's jitter.
-
-    Run times are returned in UTC so that storage backends which compare
-    serialized timestamps as strings, and comparisons around a DST fall-back
-    (where two local times share a wall-clock value), order them by instant.
+    Turn a nominal run time into the stored one: drop it if it falls on or
+    after the spec's end_at, otherwise add the spec's jitter (and drop it if
+    the jitter pushes it past end_at).
 
     Returns:
-        The run time in UTC, or None if the schedule has ended by then.
+        The run time, or None if the schedule has ended by then.
     """
-    next_time = next_time.astimezone(UTC)
-
     end_at: datetime | None = None
     if spec.end_at:
         end_at = spec.end_at
         if end_at.tzinfo is None:
             end_at = end_at.replace(tzinfo=ZoneInfo(spec.timezone))
-        end_at = end_at.astimezone(UTC)
         if next_time >= end_at:
             return None
 
@@ -140,12 +134,8 @@ def _next_cron_time(
         longer be parsed. Returning None ends the schedule instead of letting
         a stored schedule fail, and re-fire, on every scheduler tick.
     """
-    # Evaluate the fields in the schedule's timezone, whatever zone the base
-    # time arrives in (schedulers pass an aware UTC "now").
     if base_time.tzinfo is None:
         base_time = base_time.replace(tzinfo=tz)
-    else:
-        base_time = base_time.astimezone(tz)
 
     try:
         cron = croniter(normalize_cron_expression(cron_expr), base_time)

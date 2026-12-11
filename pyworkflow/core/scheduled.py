@@ -330,12 +330,14 @@ async def activate_scheduled_workflows(
         except InvalidScheduleError as e:
             # One invalid decorator (e.g. a cron with no future run) must not
             # stop the remaining scheduled workflows from activating.
+            # Constant format with positional values: the error text may hold
+            # braces (e.g. a cron of "0 {hour} * * *") that loguru would
+            # otherwise try to format.
             logger.error(
-                f"Scheduled workflow {workflow_name!r} not activated "
-                f"(schedule {schedule_id!r}): {e}",
-                workflow_name=workflow_name,
-                schedule_id=schedule_id,
-                error=str(e),
+                "Scheduled workflow {!r} not activated (schedule {!r}): {}",
+                workflow_name,
+                schedule_id,
+                str(e),
             )
             continue
         created_ids.append(schedule.schedule_id)

@@ -1,5 +1,5 @@
-"""Schedule run times are stored as UTC instants: storage string comparisons,
-DST fall-back cutoffs, backfill windows, and activation error handling."""
+"""Regression guards for schedule run times: storage string comparisons, DST
+fall-back cutoffs, backfill windows, expired specs and activation errors."""
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch

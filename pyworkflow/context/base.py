@@ -217,6 +217,7 @@ class WorkflowContext(ABC):
         cell = get_step_hook_counter_cell()
         if cell is not None:
             cell.value = value
+            cell.restored = True
         else:
             self._step_hook_counter = value
 

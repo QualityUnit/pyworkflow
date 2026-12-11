@@ -109,6 +109,43 @@ def _legacy_hook_belongs_to_step(
     return owners == {step_id}
 
 
+def _legacy_hooks_suspended_on(events: Iterable[Event], run_id: str, step_id: str) -> list[str]:
+    """
+    Return the legacy-format hooks step ``step_id`` suspended on, in call order.
+
+    Older workers kept the step_hook() counter on the workflow context, so on
+    inline paths (ONE_THREAD, force_local, local runtime) a step's legacy index
+    could be offset by step_hook() calls of earlier steps. A step re-executes
+    from the top and suspends on each of its calls in turn, so the order in
+    which it first suspended on its hooks is the order of its calls: the n-th
+    entry is the hook of its n-th call. Legacy hooks are the step hooks whose
+    HOOK_CREATED records no step. Hooks other steps also suspended on keep
+    their position here; _legacy_hook_belongs_to_step() rejects them.
+    """
+    events = list(events)
+    legacy = {
+        event.data.get("hook_id")
+        for event in events
+        if event.type == EventType.HOOK_CREATED
+        and event.data.get("step_id") is None
+        and str(event.data.get("hook_id", "")).startswith("step_hook_")
+    }
+    run_prefix = f"{run_id}:"
+    order: list[str] = []
+    for event in events:
+        if event.type not in (EventType.STEP_SUSPENDED, EventType.WORKFLOW_SUSPENDED):
+            continue
+        hook_id = event.data.get("hook_id")
+        if not isinstance(hook_id, str) or hook_id not in legacy or hook_id in order:
+            continue
+        owner = event.data.get("step_id") or ""
+        if owner.startswith(run_prefix):
+            owner = owner[len(run_prefix) :]
+        if owner == step_id:
+            order.append(hook_id)
+    return order
+
+
 def _find_hook_events(
     events: Iterable[Event], hook_id: str, owner_step_id: str | None
 ) -> tuple[Event | None, Event | None]:
@@ -230,15 +267,26 @@ async def step_hook(
     hook_received, hook_created_event = _find_hook_events(events, hook_id, signal_step_id)
 
     if hook_created_event is None:
-        # A step suspended by an older worker waits on a hook with the legacy
-        # id. Keep using that hook, but only if it provably belongs to this step.
-        legacy_id = _legacy_step_hook_id(name, hook_index)
-        legacy_received, legacy_created = _find_hook_events(events, legacy_id, None)
-        if legacy_created is not None and _legacy_hook_belongs_to_step(
-            events, ctx.run_id, legacy_id, signal_step_id
-        ):
-            hook_id = legacy_id
-            hook_received, hook_created_event = legacy_received, legacy_created
+        # A step suspended by an older worker waits on a hook with a legacy id.
+        # Keep using that hook, but only if it provably belongs to this step.
+        # If the app restored the counter, it reproduces the legacy index
+        # itself. Otherwise the legacy index may be offset, so take the hook
+        # this step suspended on for this call (see _legacy_hooks_suspended_on).
+        legacy_id: str | None
+        if counter.restored:
+            legacy_id = _legacy_step_hook_id(name, hook_index)
+        else:
+            suspended_on = _legacy_hooks_suspended_on(events, ctx.run_id, signal_step_id)
+            legacy_id = suspended_on[hook_index] if hook_index < len(suspended_on) else None
+        if legacy_id is not None:
+            legacy_received, legacy_created = _find_hook_events(events, legacy_id, None)
+            if (
+                legacy_created is not None
+                and legacy_created.data.get("name") == name
+                and _legacy_hook_belongs_to_step(events, ctx.run_id, legacy_id, signal_step_id)
+            ):
+                hook_id = legacy_id
+                hook_received, hook_created_event = legacy_received, legacy_created
 
     # If hook was already received, return the payload (replay)
     if hook_received is not None:

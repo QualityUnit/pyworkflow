@@ -39,12 +39,17 @@ class StepHookCounter:
     A fresh counter is installed for every step execution, so the n-th
     step_hook() call of a step gets the same index on every (re-)execution of
     that step, on any worker, and independently of other steps.
+
+    ``restored`` is set when the app sets the counter itself (see
+    ``WorkflowContext.set_step_hook_counter``): the index is then chosen by the
+    app rather than by the order of the calls.
     """
 
-    __slots__ = ("value",)
+    __slots__ = ("value", "restored")
 
     def __init__(self) -> None:
         self.value = 0
+        self.restored = False
 
 
 _step_hook_counter: ContextVar[StepHookCounter | None] = ContextVar(

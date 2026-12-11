@@ -4,7 +4,7 @@ import ipaddress
 from enum import Enum
 
 from pydantic import SecretStr
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, PydanticBaseSettingsSource
 
 MIN_API_TOKEN_LENGTH = 32
 
@@ -31,6 +31,26 @@ def is_loopback_host(host: str | None) -> bool:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+class _DashboardDotEnvSource(DotEnvSettingsSource):
+    """Read only DASHBOARD_* keys from the .env file.
+
+    In Docker setups the working directory's .env is shared with docker compose and the
+    user's project, so it holds unrelated keys. Some pydantic-settings releases (including
+    the one pinned in the Docker image) fail on such keys, so drop them before parsing.
+    """
+
+    def _load_env_vars(self):  # type: ignore[no-untyped-def]
+        env_vars = super()._load_env_vars()
+        prefix = (self.env_prefix or "").lower()
+        if not prefix:
+            return env_vars
+        return {
+            key: value
+            for key, value in env_vars.items()
+            if key.lower().startswith(prefix) and len(key) > len(prefix)
+        }
 
 
 class Settings(BaseSettings):
@@ -63,6 +83,26 @@ class Settings(BaseSettings):
 
     # Debug mode
     debug: bool = False
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        if isinstance(dotenv_settings, DotEnvSettingsSource):
+            dotenv_settings = _DashboardDotEnvSource(
+                settings_cls,
+                env_file=dotenv_settings.env_file,
+                env_file_encoding=dotenv_settings.env_file_encoding,
+                case_sensitive=dotenv_settings.case_sensitive,
+                env_prefix=dotenv_settings.env_prefix,
+                env_nested_delimiter=dotenv_settings.env_nested_delimiter,
+            )
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
 
     def auth_mode(self) -> AuthMode:
         """Return how requests are authenticated, without validating the configuration."""

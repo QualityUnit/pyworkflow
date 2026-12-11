@@ -93,11 +93,15 @@ def _concrete(path: str) -> str:
 
 
 def _api_routes(app) -> list[tuple[str, str]]:
+    """Every (method, path) the app serves, from the schema FastAPI generates.
+
+    ``app.openapi()`` works even with the docs endpoints disabled, and unlike
+    ``app.routes`` it sees through routers that newer FastAPI versions include lazily.
+    """
     routes = []
-    for route in app.routes:
-        methods = getattr(route, "methods", None) or set()
-        for method in sorted(methods - {"HEAD", "OPTIONS"}):
-            routes.append((method, route.path))
+    for path, operations in app.openapi()["paths"].items():
+        for method in operations:
+            routes.append((method.upper(), path))
     return routes
 
 
@@ -335,9 +339,35 @@ async def test_token_takes_precedence_over_insecure_mode(configured, monkeypatch
         assert (await client.get("/api/v1/runs", headers=AUTH)).status_code == 200
 
 
-def test_token_from_shared_env_file(tmp_path):
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        "POSTGRES_PASSWORD=x",
+        "PORT=not-a-number",
+        "DEBUG=dummy",
+        "HOST=x",
+        "FOO=",
+        "export FOO=1",
+        "lower_case=1",
+        'JSON={"a": 1}',
+    ],
+)
+def test_token_from_shared_env_file(tmp_path, unrelated):
     """The .env next to docker-compose.yml may hold keys unrelated to the dashboard."""
     from app.config import AuthMode, Settings
 
-    (tmp_path / ".env").write_text(f"DASHBOARD_API_TOKEN={TOKEN}\nPOSTGRES_PASSWORD=x\n")
-    assert Settings().validate_access_control() is AuthMode.TOKEN
+    (tmp_path / ".env").write_text(f"{unrelated}\nDASHBOARD_API_TOKEN={TOKEN}\nOTHER_KEY=1\n")
+    settings = Settings()
+    assert settings.validate_access_control() is AuthMode.TOKEN
+    assert settings.port == 8585
+    assert settings.debug is False
+    assert settings.host == "127.0.0.1"
+
+
+def test_dashboard_keys_from_env_file_are_used(tmp_path):
+    from app.config import Settings
+
+    (tmp_path / ".env").write_text("DASHBOARD_PORT=9999\nDASHBOARD_ENABLE_DOCS=true\n")
+    settings = Settings()
+    assert settings.port == 9999
+    assert settings.enable_docs is True

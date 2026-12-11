@@ -98,7 +98,11 @@ Source: `pyworkflow/primitives/step_hook.py`, `pyworkflow/primitives/step_checkp
    call within the step execution (`step_hook_id()` in `step_hook.py`). Every
    step execution counts from 0, so the same call of the same step gets the same
    id across re-executions and retries, while two steps that use the same hook
-   name never share a hook.
+   name never share a hook. The id is
+   `step_hook_{name}_{sha256(step_id)[:16]}_{index}`, so it is 17 characters
+   longer than the old `step_hook_{name}_{index}`. On MySQL the hook token
+   (`run_id:hook_id`) is stored in a `VARCHAR(255)` column, so keep hook names
+   under about 200 characters there.
 4. Everything *before* the `step_hook()` call runs again. That is why state you
    don't want to recompute (LLM turns already taken, expensive setup) must be
    read back from `load_step_checkpoint()`, not recomputed.

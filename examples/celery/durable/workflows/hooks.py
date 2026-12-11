@@ -5,7 +5,7 @@ This example demonstrates hooks for waiting on external events with Celery worke
 - Using hook() to suspend workflow and wait for external input
 - Using define_hook() for typed hooks with Pydantic validation
 - Using CLI commands to list and resume hooks
-- Composite tokens (run_id:hook_id) for self-describing tokens
+- Hook tokens (run_id:hook_id:<secret>), handed to on_created once
 
 Prerequisites:
     1. Start Redis: docker run -d -p 6379:6379 redis:7-alpine
@@ -93,7 +93,7 @@ async def simple_approval_workflow(order_id: str) -> dict:
         )
 
     # Wait for external approval
-    # Token is auto-generated in composite format: run_id:hook_id
+    # The token is generated with a random secret and passed to on_created
     approval = await hook(
         "simple_approval",
         timeout="24h",  # Expire after 24 hours

@@ -3,8 +3,34 @@ Resume hook primitive for external event delivery.
 
 Allows external systems to deliver payloads to suspended workflows.
 Uses events for idempotency checks (no separate hook storage needed).
+
+Hook tokens
+-----------
+A hook token is a bearer capability: whoever holds it can deliver a payload
+to the waiting workflow. Each hook therefore gets its own random secret when
+it is created::
+
+    <run_id>:<hook_id>:pwhk_<43 url-safe characters>
+
+The run_id and hook_id are kept in the token so it can be routed to the right
+event log. They are not secret and authenticate nothing; the secret part
+does. Only the SHA-256 digest of the whole token is persisted (in the
+``HOOK_CREATED`` event as ``token_hash`` and in ``Hook.token``). The raw token
+is handed to the workflow's ``on_created`` callback once, when the hook is
+created, and is never written to storage or logs. Replay never mints a new
+token: hooks that already have a ``HOOK_CREATED`` event re-suspend without
+calling ``on_created`` again.
+
+Hooks created by releases before this hardening have tokens of the form
+``<run_id>:<hook_id>``, with no secret. ``resume_hook()`` accepts those only
+when ``allow_legacy_hook_tokens`` is enabled (see :mod:`pyworkflow.config`),
+and only for hooks that were created without a secret.
 """
 
+import hashlib
+import hmac
+import re
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -17,19 +43,66 @@ from pyworkflow.core.exceptions import (
     HookNotFoundError,
     InvalidTokenError,
 )
-from pyworkflow.engine.events import EventType
+from pyworkflow.engine.events import Event, EventType
 from pyworkflow.storage.base import StorageBackend
 
 # Token format separator
 HOOK_TOKEN_SEPARATOR = ":"
 
+# Prefix of the secret part of a hook token. It makes the secret part
+# unambiguous (hook names may contain ":") and easy for secret scanners to spot.
+HOOK_TOKEN_SECRET_PREFIX = "pwhk_"
+
+# Prefix of the stored token digest, so the hash algorithm can change later.
+HOOK_TOKEN_DIGEST_PREFIX = "sha256:"
+
+# Bytes of randomness in a hook token secret (32 bytes = 256 bits).
+_HOOK_TOKEN_SECRET_BYTES = 32
+
+_SECRET_RE = re.compile(rf"^{re.escape(HOOK_TOKEN_SECRET_PREFIX)}[A-Za-z0-9_-]{{32,}}$")
+
+
+def split_hook_token(token: str) -> tuple[str, str, str | None]:
+    """
+    Split a hook token into run_id, hook_id and secret.
+
+    Args:
+        token: A hook token, either ``run_id:hook_id:pwhk_<secret>`` or the
+            legacy ``run_id:hook_id`` form.
+
+    Returns:
+        Tuple of (run_id, hook_id, secret). ``secret`` is None for legacy
+        tokens and hook references.
+
+    Raises:
+        InvalidTokenError: If the token format is invalid
+    """
+    if not isinstance(token, str):
+        raise InvalidTokenError("Invalid token format")
+    parts = token.split(HOOK_TOKEN_SEPARATOR, 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise InvalidTokenError("Invalid token format")
+    run_id, rest = parts
+
+    secret: str | None = None
+    hook_id = rest
+    head, sep, tail = rest.rpartition(HOOK_TOKEN_SEPARATOR)
+    if sep and _SECRET_RE.match(tail):
+        if not head:
+            raise InvalidTokenError("Invalid token format")
+        hook_id, secret = head, tail
+    return run_id, hook_id, secret
+
 
 def parse_hook_token(token: str) -> tuple[str, str]:
     """
-    Parse a composite hook token into run_id and hook_id.
+    Parse a hook token (or legacy token / hook reference) into run_id and hook_id.
+
+    The secret part, if any, is dropped. The result identifies the hook; it
+    does not authenticate anything.
 
     Args:
-        token: Composite token in format "run_id:hook_id"
+        token: Hook token in format "run_id:hook_id[:secret]"
 
     Returns:
         Tuple of (run_id, hook_id)
@@ -37,24 +110,143 @@ def parse_hook_token(token: str) -> tuple[str, str]:
     Raises:
         InvalidTokenError: If token format is invalid
     """
-    parts = token.split(HOOK_TOKEN_SEPARATOR, 1)
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise InvalidTokenError(f"Invalid token format: {token}")
-    return parts[0], parts[1]
+    run_id, hook_id, _secret = split_hook_token(token)
+    return run_id, hook_id
 
 
 def create_hook_token(run_id: str, hook_id: str) -> str:
     """
-    Create a composite hook token from run_id and hook_id.
+    Build the hook reference ``run_id:hook_id``.
+
+    This is the token format used before hook tokens carried a secret. It
+    identifies a hook but does not authenticate: ``resume_hook()`` accepts it
+    only for hooks created before the hardening, and only when
+    ``allow_legacy_hook_tokens`` is enabled. Use :func:`issue_hook_token` to
+    mint a token for a new hook.
 
     Args:
         run_id: The workflow run ID
         hook_id: The hook ID
 
     Returns:
-        Composite token in format "run_id:hook_id"
+        Hook reference in format "run_id:hook_id"
     """
     return f"{run_id}{HOOK_TOKEN_SEPARATOR}{hook_id}"
+
+
+def hash_hook_token(token: str) -> str:
+    """
+    Return the digest stored for a hook token (``sha256:<hex>``).
+
+    The digest covers the whole token, so it binds the secret to the run_id
+    and hook_id it was issued for.
+    """
+    return HOOK_TOKEN_DIGEST_PREFIX + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_hook_token(run_id: str, hook_id: str) -> tuple[str, str]:
+    """
+    Mint a new token for a hook.
+
+    Call this once, when the hook is created. Persist only the returned
+    digest; hand the token to the workflow (``on_created``) and nowhere else.
+
+    Args:
+        run_id: The workflow run ID
+        hook_id: The hook ID
+
+    Returns:
+        Tuple of (token, token_hash)
+    """
+    secret = HOOK_TOKEN_SECRET_PREFIX + secrets.token_urlsafe(_HOOK_TOKEN_SECRET_BYTES)
+    token = f"{run_id}{HOOK_TOKEN_SEPARATOR}{hook_id}{HOOK_TOKEN_SEPARATOR}{secret}"
+    return token, hash_hook_token(token)
+
+
+def _redact(run_id: str, hook_id: str, secret: str | None) -> str:
+    """Hook reference safe for messages and logs (never includes the secret)."""
+    ref = create_hook_token(run_id, hook_id)
+    return f"{ref}{HOOK_TOKEN_SEPARATOR}{HOOK_TOKEN_SECRET_PREFIX}***" if secret else ref
+
+
+def _legacy_tokens_allowed() -> bool:
+    from pyworkflow.config import get_config
+
+    return bool(getattr(get_config(), "allow_legacy_hook_tokens", False))
+
+
+async def _authenticate_hook_token(
+    token: str, storage: StorageBackend
+) -> tuple[str, str, list[Event]]:
+    """
+    Check that ``token`` is a valid token for an existing hook.
+
+    Returns:
+        Tuple of (run_id, hook_id, events of the run)
+
+    Raises:
+        InvalidTokenError: If the token is malformed
+        HookNotFoundError: If no hook accepts this token. Unknown hooks, wrong
+            secrets and rejected legacy tokens all raise this error, so callers
+            cannot tell them apart.
+    """
+    run_id, hook_id, secret = split_hook_token(token)
+    redacted = _redact(run_id, hook_id, secret)
+
+    events = await storage.get_events(run_id)
+    created = [
+        e for e in events if e.type == EventType.HOOK_CREATED and e.data.get("hook_id") == hook_id
+    ]
+    if not created:
+        logger.warning(f"Hook not found: {hook_id}", run_id=run_id, hook_id=hook_id)
+        raise HookNotFoundError(redacted)
+
+    if secret is not None:
+        presented = hash_hook_token(token)
+        # Racing executions may each have recorded HOOK_CREATED with their own
+        # token; any of them is valid. Compare against every digest.
+        matched = False
+        for event in created:
+            stored = event.data.get("token_hash")
+            if isinstance(stored, str) and hmac.compare_digest(presented, stored):
+                matched = True
+        if matched:
+            return run_id, hook_id, events
+        logger.warning(
+            f"Hook token rejected for hook {hook_id}: secret does not match",
+            run_id=run_id,
+            hook_id=hook_id,
+        )
+        raise HookNotFoundError(redacted)
+
+    # Token without a secret: only hooks created before the hardening can
+    # accept it, and only when the operator has opted in.
+    if not any(not e.data.get("token_hash") for e in created):
+        logger.warning(
+            f"Hook token rejected for hook {hook_id}: the token has no secret",
+            run_id=run_id,
+            hook_id=hook_id,
+        )
+        raise HookNotFoundError(redacted)
+
+    if not _legacy_tokens_allowed():
+        logger.warning(
+            f"Legacy hook token rejected for hook {hook_id}. The hook was created "
+            "before hook tokens carried a secret. To resume such hooks during an "
+            "upgrade, set allow_legacy_hook_tokens=True "
+            "(PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS=true), or resume it as an "
+            "operator with `pyworkflow hooks resume`.",
+            run_id=run_id,
+            hook_id=hook_id,
+        )
+        raise HookNotFoundError(redacted)
+
+    logger.warning(
+        f"Accepted legacy hook token for hook {hook_id} (allow_legacy_hook_tokens is enabled)",
+        run_id=run_id,
+        hook_id=hook_id,
+    )
+    return run_id, hook_id, events
 
 
 @dataclass
@@ -69,6 +261,20 @@ class ResumeResult:
         return f"ResumeResult(run_id={self.run_id!r}, hook_id={self.hook_id!r}, status={self.status!r})"
 
 
+def _resolve_storage(storage: StorageBackend | None) -> StorageBackend:
+    if storage is None:
+        from pyworkflow import get_storage
+
+        storage = get_storage()
+
+    if storage is None:
+        raise RuntimeError(
+            "No storage backend configured. "
+            "Either pass storage parameter or call pyworkflow.configure(storage=...)"
+        )
+    return storage
+
+
 async def resume_hook(
     token: str,
     payload: Any,
@@ -81,12 +287,16 @@ async def resume_hook(
     This function is called by external systems (webhooks, APIs, etc.)
     to deliver data to a waiting workflow.
 
+    The token must be the one the workflow received from ``on_created`` when
+    the hook was created. It is checked against the stored digest in constant
+    time; a token rebuilt from the run_id and hook name is rejected.
+
     Idempotency is checked via events:
     - HOOK_CREATED event must exist for the hook_id
     - HOOK_RECEIVED event must not exist (would mean already resumed)
 
     Args:
-        token: The hook token (composite format: run_id:hook_id)
+        token: The hook token passed to the hook's ``on_created`` callback
         payload: Data to send to the workflow
         storage: Storage backend. If None, uses the configured default.
 
@@ -95,7 +305,8 @@ async def resume_hook(
 
     Raises:
         InvalidTokenError: If the token format is invalid
-        HookNotFoundError: If no hook exists with the given token
+        HookNotFoundError: If no hook accepts the token (unknown hook, wrong
+            secret, or a legacy token that is not allowed)
         HookExpiredError: If the hook has expired
         HookAlreadyReceivedError: If the hook was already resumed
 
@@ -107,30 +318,41 @@ async def resume_hook(
             return {"run_id": result.run_id, "status": result.status}
 
         # With explicit storage
-        result = await resume_hook(
-            token="run_abc123:hook_approval_1",
-            payload={"approved": True},
-            storage=my_storage,
-        )
+        result = await resume_hook(token=token, payload={"approved": True}, storage=my_storage)
     """
-    # Get storage backend
-    if storage is None:
-        from pyworkflow import get_storage
+    storage = _resolve_storage(storage)
+    run_id, hook_id, events = await _authenticate_hook_token(token, storage)
+    return await _deliver_hook_payload(run_id, hook_id, payload, storage, events)
 
-        storage = get_storage()
 
-    if storage is None:
-        raise RuntimeError(
-            "No storage backend configured. "
-            "Either pass storage parameter or call pyworkflow.configure(storage=...)"
-        )
+async def _resume_hook_trusted(
+    run_id: str,
+    hook_id: str,
+    payload: Any,
+    *,
+    storage: StorageBackend | None = None,
+) -> ResumeResult:
+    """
+    Resume a hook identified by run_id and hook_id, without a token.
 
-    # Parse token to get run_id and hook_id
-    run_id, hook_id = parse_hook_token(token)
-
-    # Get all events for this run to check hook status
+    For trusted server-side callers only: the operator CLI (which already holds
+    storage credentials) and pyworkflow's own stream dispatcher. Never call it
+    with identifiers taken from an untrusted request; use :func:`resume_hook`
+    with the hook's token for that.
+    """
+    storage = _resolve_storage(storage)
     events = await storage.get_events(run_id)
+    return await _deliver_hook_payload(run_id, hook_id, payload, storage, events)
 
+
+async def _deliver_hook_payload(
+    run_id: str,
+    hook_id: str,
+    payload: Any,
+    storage: StorageBackend,
+    events: list[Event],
+) -> ResumeResult:
+    """Record HOOK_RECEIVED for an already-authorized hook and schedule resumption."""
     # Find HOOK_CREATED event for this hook_id
     hook_created_event = None
     hook_received_event = None
@@ -145,7 +367,7 @@ async def resume_hook(
     # Check if hook was created
     if hook_created_event is None:
         logger.warning(f"Hook not found: {hook_id} (run_id={run_id})")
-        raise HookNotFoundError(token)
+        raise HookNotFoundError(create_hook_token(run_id, hook_id))
 
     # Check if already received (idempotency check)
     if hook_received_event is not None:

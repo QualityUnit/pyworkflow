@@ -34,6 +34,8 @@ Environment Variables:
     PYWORKFLOW_CELERY_RESULT_BACKEND: Celery result backend URL
     PYWORKFLOW_RUNTIME: Default runtime (local, celery)
     PYWORKFLOW_DATA_RETENTION_DAYS: Days to retain completed/failed/cancelled runs (unset = keep forever)
+    PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS: Accept secret-less hook tokens for hooks created
+        before hook tokens carried a secret (true/false, default false). Upgrade aid only.
 """
 
 import os
@@ -94,6 +96,32 @@ def _load_env_storage_config() -> dict[str, Any] | None:
         return {"type": storage_type}
 
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off", ""}
+
+
+def _parse_bool(value: Any, name: str) -> bool:
+    """Parse a boolean from an env var or YAML value."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    raise ValueError(f"Invalid boolean for {name}: {value!r}")
+
+
+def _load_allow_legacy_hook_tokens(yaml_config: dict[str, Any], *, use_env: bool) -> bool:
+    """Resolve allow_legacy_hook_tokens: env var > YAML > False."""
+    env_value = os.getenv("PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS") if use_env else None
+    if env_value is not None:
+        return _parse_bool(env_value, "PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS")
+    if yaml_config.get("allow_legacy_hook_tokens") is not None:
+        return _parse_bool(yaml_config["allow_legacy_hook_tokens"], "allow_legacy_hook_tokens")
+    return False
+
+
 def _load_yaml_config() -> dict[str, Any]:
     """
     Load configuration from pyworkflow.config.yaml in current directory.
@@ -144,6 +172,10 @@ class PyWorkflowConfig:
         event_soft_limit: Log warning when event count reaches this (default: 10000)
         event_hard_limit: Fail workflow when event count reaches this (default: 50000)
         event_warning_interval: Log warning every N events after soft limit (default: 100)
+        allow_legacy_hook_tokens: Accept hook tokens without a secret for hooks that were
+            created before hook tokens carried one (default: False). Enable only while
+            draining such hooks after an upgrade; hooks created since always require
+            their secret.
     """
 
     # Defaults (can be overridden per-workflow)
@@ -170,6 +202,10 @@ class PyWorkflowConfig:
     event_soft_limit: int = 10_000  # Log warning at this count
     event_hard_limit: int = 50_000  # Fail workflow at this count
     event_warning_interval: int = 100  # Log warning every N events after soft limit
+
+    # Hook token policy. Upgrade aid: accept secret-less tokens for hooks created
+    # by earlier releases. Never applies to hooks created with a secret.
+    allow_legacy_hook_tokens: bool = False
 
     # Tracing Configuration
     TRACING_CONFIG: dict | None = None
@@ -218,6 +254,7 @@ def _config_from_env_and_yaml() -> PyWorkflowConfig:
         storage=storage,
         celery_broker=celery_broker,
         data_retention_days=data_retention_days,
+        allow_legacy_hook_tokens=_load_allow_legacy_hook_tokens(yaml_config, use_env=True),
     )
 
 
@@ -250,6 +287,8 @@ def configure(
         storage: Storage backend instance
         celery_broker: Celery broker URL
         aws_region: AWS region
+        allow_legacy_hook_tokens: Accept secret-less tokens for hooks created before
+            hook tokens carried a secret (upgrade aid, default False)
 
     Event Limit Settings (Advanced - modify with caution):
         event_soft_limit: Log warning when event count reaches this (default: 10000)
@@ -375,6 +414,7 @@ def configure_from_yaml(path: str | Path, discover: bool = True) -> None:
         storage=storage,
         celery_broker=celery_broker,
         data_retention_days=data_retention_days,
+        allow_legacy_hook_tokens=_load_allow_legacy_hook_tokens(yaml_config, use_env=False),
     )
     _config_loaded_from_yaml = True
 

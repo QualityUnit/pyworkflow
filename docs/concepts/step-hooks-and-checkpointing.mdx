@@ -257,7 +257,7 @@ interrupt surfaces:
    `TimeoutError`.
 
 `on_created(token)` replaces `emit_tool_request(... request_id ...)`: emit the
-pyworkflow **token** (`run_id:hook_id`) to the widget. Keep the hook's existing
+pyworkflow **token** (`run_id:hook_id:<secret>`) to the widget. Keep the hook's existing
 `post_hook(payload, params, ctx)` call to shape the tool result.
 
 **C. Delete the Redis bypass in `resume_hook`.**
@@ -265,9 +265,9 @@ In `flow_session_management_service.py`, remove the entire
 `if runtime_cache.is_pending_tool_call(hook_id): …` branch. With the tool now a
 real `step_hook`, `hook_id` is `step_hook_<name>_<n>` and the **existing**
 `pyworkflow.resume_hook(token, payload_data)` path (already in that method)
-handles it. No sniffing, one protocol. Token formats already match:
-`create_hook_token(run_id, hook_id)` == the `f"{run_id}:{hook_id}"` that method
-already builds.
+handles it. No sniffing, one protocol. The method must pass the token the
+widget received from `on_created`: hook tokens carry a per-hook secret, so a
+`f"{run_id}:{hook_id}"` built on the server no longer resumes a hook.
 
 **D. Delete the dead Redis plumbing.**
 Remove from `runtime_cache_repository.py` (and its interface

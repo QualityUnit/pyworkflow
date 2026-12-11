@@ -78,7 +78,7 @@ async def process_order(order_id: str, amount: float = 99.99) -> dict:
     - Automatic retry on failures
 
     Run with:
-        pyworkflow workflows run process_order --input '{"order_id": "123", "amount": 49.99}'
+        pyworkflow workflows run process_order --args-json '{"order_id": "123", "amount": 49.99}'
     """
     validation = await validate_order(order_id)
     if not validation["valid"]:
@@ -128,7 +128,7 @@ async def send_notification(
     - Multiple notification channels
 
     Run with:
-        pyworkflow workflows run send_notification --input '{"user_id": "user-123", "message": "Hello!"}'
+        pyworkflow workflows run send_notification --args-json '{"user_id": "user-123", "message": "Hello!"}'
     """
     if channels is None:
         channels = ["email"]
@@ -510,11 +510,11 @@ def _show_next_steps(docker_started: bool, dashboard_available: bool) -> None:
     print_info("\nNext steps:")
     print_info("")
     print_info("  1. Start a worker:")
-    print_info("     $ pyworkflow worker start")
+    print_info("     $ pyworkflow worker run")
     print_info("")
     print_info("  2. Run a workflow:")
     print_info("     $ pyworkflow workflows run process_order \\")
-    print_info('         --input \'{"order_id": "123", "amount": 49.99}\'')
+    print_info('         --args-json \'{"order_id": "123", "amount": 49.99}\'')
 
     if docker_started and dashboard_available:
         print_info("")

@@ -794,3 +794,10 @@ def test_env_file_parsing_matches_docker_compose(tmp_path, text):
     assert result.returncode == 0, result.stderr
     compose_value = json.loads(result.stdout)["services"]["x"]["environment"]["P"]
     assert read_env_file(tmp_path / ".env")["PYWORKFLOW_REDIS_PASSWORD"] == compose_value
+
+
+def test_quickstart_next_steps_use_existing_cli_options(fake_docker, isolated_env):
+    result = _run_cli(["quickstart", "--non-interactive"])
+    assert "pyworkflow worker run" in result.output
+    assert "worker start" not in result.output
+    assert "--input" not in result.output

@@ -545,6 +545,28 @@ class TestResumeHookById:
         # The workflow moved on to the next hook.
         assert len(SENT["manager"]) == 1
 
+    async def test_parse_hook_token_gives_ids_for_resume_by_id(self, wfs):
+        from pyworkflow import parse_hook_token, resume_hook_by_id
+
+        storage = InMemoryStorageBackend()
+        configure(storage=storage, default_runtime="local", default_durable=True)
+        run_id = await start(wfs.purchase_order)
+        token = SENT["vendor"][0]
+
+        parsed_run_id, hook_id = parse_hook_token(token)
+        assert parsed_run_id == run_id
+        assert hook_id == _hook_ids(await storage.get_events(run_id))[0]
+        assert "pwhk_" not in hook_id
+
+        result = await resume_hook_by_id(parsed_run_id, hook_id, {"amount": 3}, storage=storage)
+        assert result.status == "resumed"
+
+    def test_parse_hook_token_keeps_colons_in_hook_ids(self):
+        from pyworkflow import parse_hook_token
+
+        token = "run_1:hook_stream:srun_1_1:pwhk_" + "a" * 43
+        assert parse_hook_token(token) == ("run_1", "hook_stream:srun_1_1")
+
     async def test_works_for_legacy_hooks_without_the_flag(self):
         from pyworkflow import resume_hook_by_id
 

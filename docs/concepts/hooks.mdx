@@ -341,6 +341,18 @@ approval = await approval_hook(
 )
 ```
 
+The token is a secret: send it only to whoever is allowed to answer the hook.
+When you need the run id or hook id on its own, for example to show it in a UI
+or to call `resume_hook_by_id`, use `parse_hook_token` instead of splitting the
+token yourself. Hook ids can contain `:`, and the result never includes the
+secret part:
+
+```python
+from pyworkflow import parse_hook_token
+
+run_id, hook_id = parse_hook_token(token)
+```
+
 ## Use Cases
 
 ### Human Approval Workflows

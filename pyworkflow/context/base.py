@@ -141,7 +141,8 @@ class WorkflowContext(ABC):
         self._tracing: dict[str, Any] | None = None
         self._tracing_provider: Any = None  # TracingProvider instance
         self._trace_id: str | None = None  # Stable trace ID
-        # Monotonic counter backing deterministic step_hook() ids within this run.
+        # Fallback for get/set_step_hook_counter() outside a step execution.
+        # step_hook() counts per step execution (see primitives/step_checkpoint).
         self._step_hook_counter: int = 0
 
     @property
@@ -174,32 +175,50 @@ class WorkflowContext(ABC):
 
     def get_step_hook_counter(self) -> int:
         """
-        Get the current step_hook() counter for this run.
+        Get the step_hook() counter of the currently executing step.
 
-        step_hook() derives deterministic hook ids as
-        ``f"step_hook_{name}_{counter}"`` from a monotonic per-run counter.
-        Apps that checkpoint a step and restore it in a fresh process (so the
-        step body re-executes from the top) must restore this counter before
-        re-execution so the same step_hook() call reproduces the same hook id
-        and matches the recorded HOOK_CREATED/HOOK_RECEIVED events.
+        step_hook() ids are scoped to the step that calls them and carry the
+        index of the call within that step: the n-th step_hook() call of a step
+        execution uses counter value n. Every step execution starts at 0, so a
+        step that re-executes from the top reproduces the same ids by itself.
+
+        Apps that checkpoint a step and, on re-execution, skip the step_hook()
+        calls already answered must save this value before the call they
+        suspend on and restore it with :meth:`set_step_hook_counter` (inside the
+        step) before repeating that call, so it reproduces the same hook id and
+        matches the recorded HOOK_CREATED/HOOK_RECEIVED events.
 
         Returns:
-            The number of step_hook() calls made so far in this run.
+            The number of step_hook() calls made so far by the current step
+            execution. Outside a step execution, the value last set on this
+            context (step_hook() does not use it there).
         """
+        from pyworkflow.primitives.step_checkpoint import get_step_hook_counter_cell
+
+        cell = get_step_hook_counter_cell()
+        if cell is not None:
+            return cell.value
         return getattr(self, "_step_hook_counter", 0)
 
     def set_step_hook_counter(self, value: int) -> None:
         """
-        Set the step_hook() counter for this run.
+        Set the step_hook() counter of the currently executing step.
 
         Use together with :meth:`get_step_hook_counter` to restore the counter
-        when re-executing a checkpointed step across a process boundary. See
-        :meth:`get_step_hook_counter` for the full rationale.
+        when re-executing a checkpointed step. Call it from inside the step: a
+        value set outside a step execution is not seen by step_hook(), because
+        every step execution starts its own counter at 0.
 
         Args:
             value: The counter value to restore.
         """
-        self._step_hook_counter = value
+        from pyworkflow.primitives.step_checkpoint import get_step_hook_counter_cell
+
+        cell = get_step_hook_counter_cell()
+        if cell is not None:
+            cell.value = value
+        else:
+            self._step_hook_counter = value
 
     # =========================================================================
     # Abstract methods - must be implemented by subclasses

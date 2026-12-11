@@ -93,9 +93,12 @@ Source: `pyworkflow/primitives/step_hook.py`, `pyworkflow/primitives/step_checkp
    schedules the run to resume.
 3. **On resume the step re-executes from the top.** `step_hook()` scans the
    event log for its `hook_id`; finding `HOOK_RECEIVED`, it returns the payload
-   instead of suspending again. The `hook_id` is deterministic
-   (`step_hook_{name}_{counter}` — a per-context counter, `step_hook.py:121-125`),
-   so the same call site gets the same id across re-executions.
+   instead of suspending again. The `hook_id` is deterministic and scoped to
+   the step: it is derived from the step id, the hook name and the index of the
+   call within the step execution (`step_hook_id()` in `step_hook.py`). Every
+   step execution counts from 0, so the same call of the same step gets the same
+   id across re-executions and retries, while two steps that use the same hook
+   name never share a hook.
 4. Everything *before* the `step_hook()` call runs again. That is why state you
    don't want to recompute (LLM turns already taken, expensive setup) must be
    read back from `load_step_checkpoint()`, not recomputed.
@@ -263,7 +266,7 @@ pyworkflow **token** (`run_id:hook_id`) to the widget. Keep the hook's existing
 **C. Delete the Redis bypass in `resume_hook`.**
 In `flow_session_management_service.py`, remove the entire
 `if runtime_cache.is_pending_tool_call(hook_id): …` branch. With the tool now a
-real `step_hook`, `hook_id` is `step_hook_<name>_<n>` and the **existing**
+real `step_hook`, `hook_id` is a step-scoped `step_hook_…` id and the **existing**
 `pyworkflow.resume_hook(token, payload_data)` path (already in that method)
 handles it. No sniffing, one protocol. Token formats already match:
 `create_hook_token(run_id, hook_id)` == the `f"{run_id}:{hook_id}"` that method

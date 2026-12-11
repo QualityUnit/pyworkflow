@@ -24,16 +24,23 @@ Usage:
         return await process(state, human_input)
 """
 
-from collections.abc import Awaitable, Callable
+import hashlib
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from loguru import logger
 from pydantic import BaseModel
 
 from pyworkflow.context import get_context, has_context
 from pyworkflow.core.exceptions import SuspensionSignal
-from pyworkflow.primitives.step_checkpoint import get_step_id, get_step_name, get_step_run_id
+from pyworkflow.engine.events import Event, EventType
+from pyworkflow.primitives.step_checkpoint import (
+    get_step_hook_counter_cell,
+    get_step_id,
+    get_step_name,
+    get_step_run_id,
+)
 
 
 class StepHookTimeout:
@@ -50,6 +57,70 @@ class StepHookTimeout:
 
 
 STEP_HOOK_TIMEOUT = StepHookTimeout()
+
+
+def step_hook_id(step_id: str, name: str, index: int) -> str:
+    """
+    Hook id of the ``index``-th step_hook() call made by step ``step_id``.
+
+    The id is scoped to the step: the same call of the same step gets the same
+    id on every re-execution and retry, while steps that use the same hook name
+    get different ids. The step id is folded in as a fixed-length digest just
+    before the index, so ids of different steps cannot collide whatever the step
+    ids and hook names contain, and the id stays short. The id still starts
+    with ``step_hook_{name}_``.
+    """
+    step_digest = hashlib.sha256(step_id.encode()).hexdigest()[:16]
+    return f"step_hook_{name}_{step_digest}_{index}"
+
+
+def _legacy_step_hook_id(name: str, index: int) -> str:
+    """Id format used before step hook ids were scoped to their step."""
+    return f"step_hook_{name}_{index}"
+
+
+def _legacy_hook_belongs_to_step(
+    events: Iterable[Event], run_id: str, hook_id: str, step_id: str
+) -> bool:
+    """
+    Report whether a legacy-format hook was created by step ``step_id``.
+
+    Legacy ids do not name their step, and different steps could produce the
+    same legacy id. The step that created a step hook always suspended on it,
+    and that suspension is recorded with both ids (STEP_SUSPENDED, and
+    WORKFLOW_SUSPENDED on inline paths). The hook belongs to the step only if
+    every such record for the hook names this step: a hook no step suspended
+    on, or one that several steps suspended on, is not attributed to any step.
+    """
+    run_prefix = f"{run_id}:"
+    owners: set[str] = set()
+    for event in events:
+        if event.type not in (EventType.STEP_SUSPENDED, EventType.WORKFLOW_SUSPENDED):
+            continue
+        if event.data.get("hook_id") != hook_id:
+            continue
+        owner = event.data.get("step_id")
+        if not owner:
+            continue
+        # Older workers recorded the composite "run_id:step_id" here.
+        if owner.startswith(run_prefix):
+            owner = owner[len(run_prefix) :]
+        owners.add(owner)
+    return owners == {step_id}
+
+
+def _find_hook_events(events: Iterable[Event], hook_id: str) -> tuple[Event | None, Event | None]:
+    """Return the (HOOK_RECEIVED, HOOK_CREATED) events recorded for ``hook_id``."""
+    hook_received = None
+    hook_created = None
+    for event in events:
+        if event.data.get("hook_id") != hook_id:
+            continue
+        if event.type == EventType.HOOK_CREATED:
+            hook_created = event
+        elif event.type == EventType.HOOK_RECEIVED:
+            hook_received = event
+    return hook_received, hook_created
 
 
 async def step_hook(
@@ -132,31 +203,37 @@ async def step_hook(
         )
     signal_step_name = get_step_name()
 
-    # Generate deterministic hook_id based on step_run_id and hook name
-    # This ensures the same hook call gets the same ID on re-execution
-    hook_counter = getattr(ctx, "_step_hook_counter", 0)
-    ctx._step_hook_counter = hook_counter + 1  # type: ignore[attr-defined]
-    hook_id = f"step_hook_{name}_{hook_counter}"
+    # The hook id names the step and the index of this call within the step
+    # execution. Every step execution starts its own counter at 0 (see
+    # set_step_execution_context), so re-executions and retries of a step
+    # reproduce its ids, and no step can see another step's hook.
+    counter = get_step_hook_counter_cell()
+    if counter is None:
+        raise RuntimeError("step_hook() must be called within a @step function.")
+    hook_index = counter.value
+    counter.value = hook_index + 1
+    hook_id = step_hook_id(signal_step_id, name, hook_index)
 
     # Check if hook result is already available (from previous execution)
-    # Look for HOOK_RECEIVED event with this hook_id
-    from pyworkflow.engine.events import EventType
-
     events = await storage.get_events(ctx.run_id)
-    hook_received = None
-    hook_created_event = None
+    hook_received, hook_created_event = _find_hook_events(events, hook_id)
 
-    for event in events:
-        if event.type == EventType.HOOK_CREATED and event.data.get("hook_id") == hook_id:
-            hook_created_event = event
-        elif event.type == EventType.HOOK_RECEIVED and event.data.get("hook_id") == hook_id:
-            hook_received = event
+    if hook_created_event is None and hook_received is None:
+        # A step suspended by an older worker waits on a hook with the legacy
+        # id. Keep using that hook, but only if it provably belongs to this step.
+        legacy_id = _legacy_step_hook_id(name, hook_index)
+        legacy_received, legacy_created = _find_hook_events(events, legacy_id)
+        if legacy_created is not None and _legacy_hook_belongs_to_step(
+            events, ctx.run_id, legacy_id, signal_step_id
+        ):
+            hook_id = legacy_id
+            hook_received, hook_created_event = legacy_received, legacy_created
 
     # If hook was already received, return the payload (replay)
     if hook_received is not None:
         from pyworkflow.serialization.decoder import deserialize
 
-        payload = deserialize(hook_received.data.get("payload"))
+        payload = deserialize(cast(str, hook_received.data.get("payload")))
         logger.debug(
             f"Step hook '{name}' already received, returning cached payload",
             run_id=ctx.run_id,
@@ -239,6 +316,8 @@ async def step_hook(
         timeout_seconds=timeout_seconds,
         name=name,
     )
+    # Record which step owns the hook (informational; the id already scopes it).
+    hook_event.data["step_id"] = signal_step_id
     await storage.record_event(hook_event)
 
     # Create hook record in storage

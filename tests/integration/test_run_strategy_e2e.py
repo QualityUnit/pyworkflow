@@ -16,7 +16,8 @@ so the tests can prove the strategy end to end:
   run still survives sleep / hook / retry / child suspensions
   without re-executing steps that already completed.
 
-Requires Redis at localhost:6379 (uses db 14). Marked slow (boots real workers).
+Requires Redis at localhost:6379, or at ``$PYWORKFLOW_E2E_REDIS_URL`` (uses db 14).
+Marked slow (boots real workers).
 """
 
 import asyncio
@@ -33,10 +34,12 @@ from pathlib import Path
 
 import pytest
 
+REDIS_URL = os.environ.get("PYWORKFLOW_E2E_REDIS_URL", "redis://localhost:6379").rstrip("/")
+
 try:
     import redis as _redis
 
-    _redis.from_url("redis://localhost:6379/0").ping()
+    _redis.from_url(f"{REDIS_URL}/0").ping()
     REDIS_AVAILABLE = True
 except Exception:
     REDIS_AVAILABLE = False
@@ -47,7 +50,7 @@ pytestmark = [
     pytest.mark.skipif(not REDIS_AVAILABLE, reason="Redis not available"),
 ]
 
-BROKER = "redis://localhost:6379/14"
+BROKER = f"{REDIS_URL}/14"
 APP_MODULE = "_run_strategy_e2e_app"
 DRIVER = "_run_strategy_e2e_driver"
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -136,8 +139,8 @@ class Cluster:
     def steps(self, run_id: str) -> list[dict]:
         return [t for t in self.trace(run_id) if t["event"].startswith("step:")]
 
-    def token(self, run_id: str, timeout: float = 30) -> str:
-        path = self.marker_dir / f"{run_id}.token"
+    def token(self, run_id: str, timeout: float = 30, label: str | None = None) -> str:
+        path = self.marker_dir / (f"{run_id}.{label}.token" if label else f"{run_id}.token")
         assert _wait_for(path.exists, timeout=timeout), f"hook token never written for {run_id}"
         return path.read_text()
 
@@ -407,6 +410,34 @@ class TestOneThreadSurvivesSuspension:
         assert cluster.result(run_id) == [2, 4, 6]
         assert {s["worker"] for s in cluster.steps(run_id)} == {WF_WORKER}
         assert cluster.event_types(run_id).count("step_completed") == 3
+
+
+class TestStepHookScopedToStep:
+    """An answer to one step's step_hook() is never returned to another step
+    that uses the same hook name, whether steps are dispatched to the step
+    worker (a fresh context per step task) or run inline."""
+
+    @pytest.mark.parametrize("strategy", ["distributed", "one_thread"])
+    def test_answer_for_one_step_is_not_returned_to_another(self, cluster: Cluster, strategy: str):
+        run_id = cluster.start("s_two_approvals", strategy)
+        small = cluster.token(run_id, label="small")
+        cluster.deliver_hook(small, {"approved": True, "for": "small"})
+
+        # The second step must create and wait on its own hook.
+        large = cluster.token(run_id, label="large", timeout=60)
+        assert large != small
+        assert cluster.wait_status(run_id, "suspended") == "suspended", cluster.worker_logs()
+        events = [t["event"] for t in cluster.steps(run_id)]
+        assert "step:approve_large:after_hook" not in events, events
+
+        cluster.deliver_hook(large, {"approved": False, "for": "large"})
+        assert cluster.wait_terminal(run_id, timeout=90) == "completed", cluster.worker_logs()
+        assert cluster.result(run_id) == {
+            "small": {"approved": True, "for": "small"},
+            "large": {"approved": False, "for": "large"},
+        }
+        expected_worker = STEP_WORKER if strategy == "distributed" else WF_WORKER
+        assert {s["worker"] for s in cluster.steps(run_id)} == {expected_worker}
 
 
 class TestOneThreadAcrossRuns:

@@ -7,12 +7,16 @@ A schedule stored with such an expression must stop instead of re-firing on
 every scheduler tick, and must not block other due schedules.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
+from typing import Any
 
 import pytest
+from celery import Celery
 
 import pyworkflow
 from pyworkflow import workflow
+from pyworkflow.celery import scheduler as beat_scheduler
+from pyworkflow.celery.tasks import execute_scheduled_workflow_task
 from pyworkflow.primitives.schedule import create_schedule
 from pyworkflow.scheduler import LocalScheduler
 from pyworkflow.storage.memory import InMemoryStorageBackend
@@ -91,3 +95,48 @@ async def test_stored_unmatchable_schedule_stops_and_does_not_block_others() -> 
         assert stale.next_run_time is None
     finally:
         pyworkflow.reset_config()
+
+
+@pytest.mark.asyncio
+async def test_beat_exhausts_stored_cron_and_keeps_dispatching_valid_cron(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 11, 9, 0, 5, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now.astimezone(tz)
+
+    storage = InMemoryStorageBackend()
+    scheduler = beat_scheduler.PyWorkflowScheduler(app=Celery(), lazy=True)
+    monkeypatch.setattr(beat_scheduler, "datetime", Clock)
+    monkeypatch.setattr(scheduler, "_get_storage", lambda: storage)
+    dispatched: list[str] = []
+
+    def publish(*, kwargs: dict[str, Any], queue: str) -> None:
+        assert queue == "pyworkflow.schedules"
+        dispatched.append(kwargs["schedule_id"])
+
+    monkeypatch.setattr(execute_scheduled_workflow_task, "apply_async", publish)
+    for schedule_id, expression, age in [
+        ("stale", "0 0 31/5 2 *", 120),
+        ("valid", "* * * * *", 60),
+    ]:
+        await storage.create_schedule(
+            Schedule(
+                schedule_id=schedule_id,
+                workflow_name="target",
+                spec=ScheduleSpec(cron=expression),
+                next_run_time=now - timedelta(seconds=age),
+            )
+        )
+
+    await scheduler._process_due_schedules()
+    stale = await storage.get_schedule("stale")
+    assert stale is not None
+    assert stale.next_run_time is None
+
+    now += timedelta(minutes=1)
+    await scheduler._process_due_schedules()
+    assert dispatched == ["stale", "valid", "valid"]

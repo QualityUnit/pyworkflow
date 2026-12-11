@@ -78,7 +78,7 @@ Execution backends. `runtime/local.py` runs workflows in-process. `runtime/celer
 ### Serialization
 **Directory**: `pyworkflow/serialization/`
 
-`encoder.py` converts Python objects to JSON-safe dicts (with cloudpickle fallback for complex types). `decoder.py` reverses the process. This layer has no dependencies on any other project layer — it is a pure utility.
+`encoder.py` converts Python objects to JSON-safe dicts (with cloudpickle fallback for complex types). `decoder.py` reverses the process. Encoded types are written as `{"__type__": ...}` marker objects; a plain dict that has a `__type__` key of its own is written as an `escaped_dict` marker, so the decoder never mistakes user data for a marker. Enum markers are rebuilt only when they name an `enum.Enum` subclass. This layer has no dependencies on any other project layer — it is a pure utility.
 
 **Allowed imports**: stdlib only (json, base64, datetime) plus cloudpickle.
 

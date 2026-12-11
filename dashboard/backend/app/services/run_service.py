@@ -32,6 +32,13 @@ RESERVED_START_PARAMETERS: frozenset[str] = frozenset(
     if param.kind not in _VARIADIC_KINDS
 )
 
+# Keys the runtimes store next to a run's workflow kwargs and take back out of
+# them when a run is resumed or recovered. A workflow argument with one of these
+# names would be read as engine settings, so it is reserved as well.
+RESERVED_ENGINE_KWARGS: frozenset[str] = frozenset({"_tracing_config", "_workflow_run_strategy"})
+
+RESERVED_KWARG_NAMES: frozenset[str] = RESERVED_START_PARAMETERS | RESERVED_ENGINE_KWARGS
+
 
 class InvalidRunArgumentsError(Exception):
     """The request's workflow arguments do not fit the target workflow."""
@@ -42,8 +49,9 @@ def validate_workflow_kwargs(
 ) -> dict[str, Any]:
     """Check request kwargs against the workflow's signature.
 
-    Rejects names reserved by ``pyworkflow.start()``, names the workflow does not
-    accept, and missing required arguments.
+    Rejects names reserved by the engine (``pyworkflow.start()`` parameters and
+    the runtimes' stored service kwargs), names the workflow does not accept, and
+    missing required arguments.
 
     Args:
         workflow_meta: Registered metadata of the target workflow.
@@ -55,7 +63,7 @@ def validate_workflow_kwargs(
     Raises:
         InvalidRunArgumentsError: If any argument is reserved, unknown or missing.
     """
-    reserved = sorted(RESERVED_START_PARAMETERS.intersection(kwargs))
+    reserved = sorted(RESERVED_KWARG_NAMES.intersection(kwargs))
     if reserved:
         raise InvalidRunArgumentsError(
             f"Argument name(s) reserved for the workflow engine cannot be passed "

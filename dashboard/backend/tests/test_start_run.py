@@ -22,6 +22,8 @@ RESERVED_NAMES = [
     "storage",
     "workflow_run_strategy",
     "workflow_func",
+    "_tracing_config",
+    "_workflow_run_strategy",
 ]
 
 RESERVED_VALUES: dict[str, Any] = {
@@ -32,6 +34,8 @@ RESERVED_VALUES: dict[str, Any] = {
     "storage": "memory",
     "workflow_run_strategy": "one_thread",
     "workflow_func": "x",
+    "_tracing_config": {"provider": "langfuse", "host": "http://127.0.0.1:9"},
+    "_workflow_run_strategy": "one_thread",
 }
 
 
@@ -167,7 +171,23 @@ async def test_reserved_names_track_start_signature():
         if param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
     }
     assert named == RESERVED_START_PARAMETERS
-    assert set(RESERVED_NAMES) <= RESERVED_START_PARAMETERS
+
+
+async def test_reserved_names_cover_stored_engine_kwargs():
+    """Every service key a runtime takes back out of stored kwargs is reserved."""
+    import re
+    from pathlib import Path
+
+    from app.services.run_service import RESERVED_ENGINE_KWARGS, RESERVED_KWARG_NAMES
+
+    package_root = Path(pyworkflow.__file__).parent
+    popped = set()
+    for path in package_root.rglob("*.py"):
+        popped.update(re.findall(r"kwargs\.pop\(\s*[\"'](_\w+)[\"']", path.read_text()))
+
+    assert popped, "expected the runtimes to pop service kwargs on resume"
+    assert popped <= RESERVED_ENGINE_KWARGS
+    assert set(RESERVED_NAMES) == RESERVED_KWARG_NAMES
 
 
 async def test_top_level_tracing_field_never_reaches_start(client, start_spy):

@@ -1,9 +1,13 @@
+# Local development example: ports bind to 127.0.0.1 only. Redis here has no
+# password, so never publish it on other interfaces. `pyworkflow setup`
+# generates a stack with generated passwords instead.
+
 services:
   redis:
     image: redis:7-alpine
     container_name: pyworkflow-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -14,12 +18,12 @@ services:
     restart: unless-stopped
 
   dashboard-backend:
-    image: yashabro/pyworkflow-dashboard-backend:latest
+    image: yashabro/pyworkflow-dashboard-backend:0.4.2
     platform: linux/amd64
     container_name: pyworkflow-dashboard-backend
     working_dir: /app/project
     ports:
-      - "8585:8585"
+      - "127.0.0.1:8585:8585"
     environment:
       - DASHBOARD_PYWORKFLOW_CONFIG_PATH=/app/project/pyworkflow.config.yaml
       - DASHBOARD_STORAGE_TYPE=sqlite
@@ -39,11 +43,11 @@ services:
     restart: unless-stopped
 
   dashboard-frontend:
-    image: yashabro/pyworkflow-dashboard-frontend:latest
+    image: yashabro/pyworkflow-dashboard-frontend:0.4.2
     platform: linux/amd64
     container_name: pyworkflow-dashboard-frontend
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     environment:
       - VITE_API_URL=http://localhost:8585
     depends_on:

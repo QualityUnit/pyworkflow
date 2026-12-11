@@ -8,7 +8,7 @@ This example demonstrates scheduled workflow execution with Celery Beat.
 - Schedule management (pause, resume, delete)
 
 Prerequisites:
-    1. Start Redis: docker run -d -p 6379:6379 redis:7-alpine
+    1. Start Redis: docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
     2. Start worker: pyworkflow --module examples.celery.durable.12_schedules worker run
     3. Start beat: pyworkflow --module examples.celery.durable.12_schedules beat run
 

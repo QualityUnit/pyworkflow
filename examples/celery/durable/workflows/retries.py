@@ -7,7 +7,7 @@ This example demonstrates automatic retry handling on Celery workers.
 - FatalError stops workflow immediately (no retry)
 
 Prerequisites:
-    1. Start Redis: docker run -d -p 6379:6379 redis:7-alpine
+    1. Start Redis: docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
     2. Start worker: pyworkflow --module examples.celery.durable.03_retries worker run
 
 Run with CLI:

@@ -7,7 +7,7 @@ This example demonstrates batch item processing on Celery workers.
 - Aggregate results
 
 Prerequisites:
-    1. Start Redis: docker run -d -p 6379:6379 redis:7-alpine
+    1. Start Redis: docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
     2. Start worker: pyworkflow --module examples.celery.durable.04_batch_processing worker run
 
 Run with CLI:

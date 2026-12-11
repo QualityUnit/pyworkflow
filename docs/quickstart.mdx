@@ -95,14 +95,17 @@ If you prefer to set up manually or need more control:
     docker compose up -d
     ```
 
-    This starts Redis and the PyWorkflow Dashboard.
+    This starts Redis and the PyWorkflow Dashboard. Setup generates random
+    passwords into `.env` (mode 0600), and every service listens on
+    `127.0.0.1` only. Keep `.env` and `pyworkflow.config.yaml` out of version
+    control.
   </Tab>
   <Tab title="Manual">
     Start each component manually:
 
     ```bash
     # 1. Start Redis
-    docker run -d -p 6379:6379 redis:7-alpine
+    docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 
     # 2. Create config file
     cat > pyworkflow.config.yaml << EOF

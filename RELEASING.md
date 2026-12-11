@@ -29,7 +29,7 @@ mypy pyworkflow
 
 ### 2. Update Version
 
-Update version in THREE places (must match):
+Update the version in these places (they must match):
 
 1. **pyproject.toml** (line 7):
    ```toml
@@ -41,9 +41,13 @@ Update version in THREE places (must match):
    __version__ = "0.2.0"
    ```
 
-3. Commit version bump:
+3. **Dashboard image tags** in `docker-compose.yaml` and
+   `examples/celery/durable/docker-compose.yml` (`yashabro/pyworkflow-dashboard-*:<version>`).
+   `tests/unit/test_cli_compose_security.py` fails until they match.
+
+4. Commit version bump:
    ```bash
-   git add pyproject.toml pyworkflow/__init__.py
+   git add pyproject.toml pyworkflow/__init__.py docker-compose.yaml examples/celery/durable/docker-compose.yml
    git commit -m "chore: bump version to 0.2.0"
    git push origin main
    ```

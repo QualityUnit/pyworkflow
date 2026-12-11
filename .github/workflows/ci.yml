@@ -176,10 +176,19 @@ jobs:
           PYTHONPATH: dashboard/backend
         run: poetry run pytest dashboard/backend/tests/ -v --tb=short
 
+  # Required status check for main. It must always run and fail explicitly: a job skipped
+  # because a dependency failed reports "skipped", which GitHub treats as passing.
   test-all:
     name: All Tests Passed
+    if: always()
     needs: [lint, type-check, test, dashboard]
     runs-on: ubuntu-latest
     steps:
+      - name: Fail unless every required job succeeded
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: |
+          echo "::error::Required jobs did not all succeed: ${{ join(needs.*.result, ', ') }}"
+          exit 1
+
       - name: All tests passed
         run: echo "All CI checks passed successfully!"

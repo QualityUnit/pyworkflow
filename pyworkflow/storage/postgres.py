@@ -70,8 +70,14 @@ class PostgresMigrationRunner(MigrationRunner):
         self._pool = pool
 
     async def ensure_schema_versions_table(self) -> None:
-        """Create schema_versions table if it doesn't exist."""
+        """Create schema_versions table if it doesn't exist.
+
+        Checks the catalog first so an existing database gets no DDL (Citus
+        would propagate even a no-op CREATE ... IF NOT EXISTS).
+        """
         async with self._pool.acquire() as conn:
+            if await conn.fetchval("SELECT to_regclass('schema_versions') IS NOT NULL"):
+                return
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS schema_versions (
                     version INTEGER PRIMARY KEY,
@@ -253,6 +259,8 @@ class PostgresMigrationRunner(MigrationRunner):
                 await conn.execute(
                     "ALTER TABLE stream_subscriptions ADD COLUMN IF NOT EXISTS result JSONB NULL"
                 )
+            elif migration.version == 8:
+                await self._v8_baseline(conn)
             elif migration.up_func:
                 await migration.up_func(conn)
             elif migration.up_sql and migration.up_sql != "SELECT 1":
@@ -268,6 +276,303 @@ class PostgresMigrationRunner(MigrationRunner):
                 datetime.now(UTC),
                 migration.description,
             )
+
+    async def _v8_baseline(self, conn: asyncpg.Connection) -> None:
+        """Migration v8 (baseline): the complete schema as of v8.
+
+        Creates each table and index only when it is missing (``to_regclass``),
+        so a database the pre-v8 inline sweep kept complete gets no DDL. A fresh
+        database gets everything here instead of replaying v1..v7.
+
+        Never edit this method (CI enforces it): change the schema with a new
+        migration.
+        """
+        for name, ddl in (
+            (
+                "workflow_runs",
+                """
+                    CREATE TABLE IF NOT EXISTS workflow_runs (
+                        run_id TEXT PRIMARY KEY,
+                        workflow_name TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL,
+                        started_at TIMESTAMPTZ,
+                        completed_at TIMESTAMPTZ,
+                        input_args TEXT NOT NULL DEFAULT '[]',
+                        input_kwargs TEXT NOT NULL DEFAULT '{}',
+                        result TEXT,
+                        error TEXT,
+                        idempotency_key TEXT,
+                        max_duration TEXT,
+                        metadata TEXT DEFAULT '{}',
+                        recovery_attempts INTEGER DEFAULT 0,
+                        max_recovery_attempts INTEGER DEFAULT 3,
+                        recover_on_worker_loss BOOLEAN DEFAULT TRUE,
+                        parent_run_id TEXT REFERENCES workflow_runs(run_id),
+                        nesting_depth INTEGER DEFAULT 0,
+                        continued_from_run_id TEXT,
+                        continued_to_run_id TEXT
+                    )
+                """,
+            ),
+            (
+                "idx_runs_status",
+                "CREATE INDEX IF NOT EXISTS idx_runs_status ON workflow_runs(status)",
+            ),
+            (
+                "idx_runs_workflow_name",
+                "CREATE INDEX IF NOT EXISTS idx_runs_workflow_name ON workflow_runs(workflow_name)",
+            ),
+            (
+                "idx_runs_created_at",
+                "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON workflow_runs(created_at DESC)",
+            ),
+            (
+                "idx_runs_created_at_run_id",
+                "CREATE INDEX IF NOT EXISTS idx_runs_created_at_run_id "
+                "ON workflow_runs(created_at DESC, run_id DESC)",
+            ),
+            (
+                "idx_runs_idempotency_key",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency_key "
+                "ON workflow_runs(idempotency_key) WHERE idempotency_key IS NOT NULL",
+            ),
+            (
+                "idx_runs_parent_run_id",
+                "CREATE INDEX IF NOT EXISTS idx_runs_parent_run_id ON workflow_runs(parent_run_id)",
+            ),
+            (
+                "events",
+                """
+                    CREATE TABLE IF NOT EXISTS events (
+                        event_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+                        sequence INTEGER NOT NULL,
+                        type TEXT NOT NULL,
+                        timestamp TIMESTAMPTZ NOT NULL,
+                        data TEXT NOT NULL DEFAULT '{}',
+                        step_id TEXT
+                    )
+                """,
+            ),
+            (
+                "idx_events_run_id_sequence",
+                "CREATE INDEX IF NOT EXISTS idx_events_run_id_sequence ON events(run_id, sequence)",
+            ),
+            (
+                "idx_events_run_id_type",
+                "CREATE INDEX IF NOT EXISTS idx_events_run_id_type ON events(run_id, type)",
+            ),
+            (
+                "idx_events_run_id_step_id_type",
+                "CREATE INDEX IF NOT EXISTS idx_events_run_id_step_id_type "
+                "ON events(run_id, step_id, type)",
+            ),
+            (
+                "steps",
+                """
+                    CREATE TABLE IF NOT EXISTS steps (
+                        step_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+                        step_name TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL,
+                        started_at TIMESTAMPTZ,
+                        completed_at TIMESTAMPTZ,
+                        input_args TEXT NOT NULL DEFAULT '[]',
+                        input_kwargs TEXT NOT NULL DEFAULT '{}',
+                        result TEXT,
+                        error TEXT,
+                        retry_count INTEGER DEFAULT 0
+                    )
+                """,
+            ),
+            (
+                "idx_steps_run_id",
+                "CREATE INDEX IF NOT EXISTS idx_steps_run_id ON steps(run_id)",
+            ),
+            (
+                "hooks",
+                """
+                    CREATE TABLE IF NOT EXISTS hooks (
+                        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+                        hook_id TEXT NOT NULL,
+                        token TEXT UNIQUE NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL,
+                        received_at TIMESTAMPTZ,
+                        expires_at TIMESTAMPTZ,
+                        status TEXT NOT NULL,
+                        payload TEXT,
+                        metadata TEXT DEFAULT '{}',
+                        PRIMARY KEY (run_id, hook_id)
+                    )
+                """,
+            ),
+            (
+                "idx_hooks_token",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_hooks_token ON hooks(token)",
+            ),
+            (
+                "idx_hooks_run_id",
+                "CREATE INDEX IF NOT EXISTS idx_hooks_run_id ON hooks(run_id)",
+            ),
+            (
+                "idx_hooks_status",
+                "CREATE INDEX IF NOT EXISTS idx_hooks_status ON hooks(status)",
+            ),
+            (
+                "schedules",
+                """
+                    CREATE TABLE IF NOT EXISTS schedules (
+                        schedule_id TEXT PRIMARY KEY,
+                        workflow_name TEXT NOT NULL,
+                        spec TEXT NOT NULL,
+                        spec_type TEXT NOT NULL,
+                        timezone TEXT,
+                        input_args TEXT NOT NULL DEFAULT '[]',
+                        input_kwargs TEXT NOT NULL DEFAULT '{}',
+                        status TEXT NOT NULL,
+                        overlap_policy TEXT NOT NULL,
+                        next_run_time TIMESTAMPTZ,
+                        last_run_time TIMESTAMPTZ,
+                        running_run_ids TEXT DEFAULT '[]',
+                        metadata TEXT DEFAULT '{}',
+                        created_at TIMESTAMPTZ NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL,
+                        paused_at TIMESTAMPTZ,
+                        deleted_at TIMESTAMPTZ
+                    )
+                """,
+            ),
+            (
+                "idx_schedules_status",
+                "CREATE INDEX IF NOT EXISTS idx_schedules_status ON schedules(status)",
+            ),
+            (
+                "idx_schedules_next_run_time",
+                "CREATE INDEX IF NOT EXISTS idx_schedules_next_run_time "
+                "ON schedules(next_run_time)",
+            ),
+            (
+                "idx_schedules_workflow_name",
+                "CREATE INDEX IF NOT EXISTS idx_schedules_workflow_name "
+                "ON schedules(workflow_name)",
+            ),
+            (
+                "cancellation_flags",
+                """
+                    CREATE TABLE IF NOT EXISTS cancellation_flags (
+                        run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+                        created_at TIMESTAMPTZ NOT NULL
+                    )
+                """,
+            ),
+            (
+                "checkpoints",
+                """
+                    CREATE TABLE IF NOT EXISTS checkpoints (
+                        step_run_id TEXT PRIMARY KEY,
+                        data JSONB NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                """,
+            ),
+            (
+                "streams",
+                """
+                    CREATE TABLE IF NOT EXISTS streams (
+                        stream_id TEXT PRIMARY KEY,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        metadata JSONB DEFAULT '{}'
+                    )
+                """,
+            ),
+            (
+                "signals",
+                """
+                    CREATE TABLE IF NOT EXISTS signals (
+                        stream_run_id TEXT NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        signal_id TEXT NOT NULL,
+                        stream_id TEXT NOT NULL,
+                        signal_type TEXT NOT NULL,
+                        payload JSONB NOT NULL DEFAULT '{}',
+                        published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        source_run_id TEXT,
+                        metadata JSONB DEFAULT '{}',
+                        PRIMARY KEY (stream_id, stream_run_id, sequence)
+                    )
+                """,
+            ),
+            (
+                "idx_signals_signal_id",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_signals_signal_id ON signals(signal_id)",
+            ),
+            (
+                "stream_subscriptions",
+                """
+                    CREATE TABLE IF NOT EXISTS stream_subscriptions (
+                        stream_id TEXT NOT NULL,
+                        step_run_id TEXT NOT NULL,
+                        signal_types JSONB NOT NULL DEFAULT '[]',
+                        status TEXT NOT NULL DEFAULT 'waiting',
+                        stream_run_id TEXT,
+                        parent_run_id TEXT,
+                        parent_hook_token TEXT,
+                        result JSONB,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (stream_id, step_run_id)
+                    )
+                """,
+            ),
+            (
+                "idx_subscriptions_status",
+                "CREATE INDEX IF NOT EXISTS idx_subscriptions_status "
+                "ON stream_subscriptions(stream_id, status)",
+            ),
+            (
+                "idx_subscriptions_stream_run",
+                "CREATE INDEX IF NOT EXISTS idx_subscriptions_stream_run "
+                "ON stream_subscriptions(stream_id, stream_run_id)",
+            ),
+            (
+                "scheduled_signals",
+                """
+                    CREATE TABLE IF NOT EXISTS scheduled_signals (
+                        id TEXT PRIMARY KEY,
+                        stream_id TEXT NOT NULL,
+                        signal_type TEXT NOT NULL,
+                        payload JSONB NOT NULL DEFAULT '{}',
+                        due_at TIMESTAMPTZ NOT NULL,
+                        stream_run_id TEXT,
+                        metadata JSONB DEFAULT '{}',
+                        delivered BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                """,
+            ),
+            (
+                "idx_scheduled_signals_due",
+                "CREATE INDEX IF NOT EXISTS idx_scheduled_signals_due "
+                "ON scheduled_signals(delivered, due_at)",
+            ),
+            (
+                "signal_acknowledgments",
+                """
+                    CREATE TABLE IF NOT EXISTS signal_acknowledgments (
+                        signal_id TEXT NOT NULL,
+                        step_run_id TEXT NOT NULL,
+                        acknowledged_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (signal_id, step_run_id)
+                    )
+                """,
+            ),
+        ):
+            if await conn.fetchval("SELECT to_regclass($1) IS NULL", name):
+                await conn.execute(ddl)
 
 
 class PostgresStorageBackend(StorageBackend):
@@ -464,272 +769,18 @@ class PostgresStorageBackend(StorageBackend):
             await lock_conn.close()
 
     async def _initialize_schema(self) -> None:
-        """Create database tables if they don't exist and run migrations."""
+        """Bring the schema to the latest migration.
+
+        Migrations are the only place schema DDL lives: a fresh database gets the
+        latest baseline migration, an existing one its pending migrations.
+        Callers go through _ensure_schema(), which holds the schema-init lock.
+        """
         if not self._pool:
             await self.connect()
 
         pool = await self._get_pool()
-
-        # Run migrations first (handles schema versioning)
         runner = PostgresMigrationRunner(pool)
         await runner.run_migrations()
-
-        async with pool.acquire() as conn:
-            # Workflow runs table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS workflow_runs (
-                    run_id TEXT PRIMARY KEY,
-                    workflow_name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL,
-                    started_at TIMESTAMPTZ,
-                    completed_at TIMESTAMPTZ,
-                    input_args TEXT NOT NULL DEFAULT '[]',
-                    input_kwargs TEXT NOT NULL DEFAULT '{}',
-                    result TEXT,
-                    error TEXT,
-                    idempotency_key TEXT,
-                    max_duration TEXT,
-                    metadata TEXT DEFAULT '{}',
-                    recovery_attempts INTEGER DEFAULT 0,
-                    max_recovery_attempts INTEGER DEFAULT 3,
-                    recover_on_worker_loss BOOLEAN DEFAULT TRUE,
-                    parent_run_id TEXT REFERENCES workflow_runs(run_id),
-                    nesting_depth INTEGER DEFAULT 0,
-                    continued_from_run_id TEXT,
-                    continued_to_run_id TEXT
-                )
-            """)
-
-            # Indexes for workflow_runs
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_runs_status ON workflow_runs(status)"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_runs_workflow_name ON workflow_runs(workflow_name)"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON workflow_runs(created_at DESC)"
-            )
-            # Composite index backing keyset pagination + ORDER BY created_at DESC, run_id DESC
-            # (see list_runs / issue #482).
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_runs_created_at_run_id "
-                "ON workflow_runs(created_at DESC, run_id DESC)"
-            )
-            await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency_key ON workflow_runs(idempotency_key) WHERE idempotency_key IS NOT NULL"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_runs_parent_run_id ON workflow_runs(parent_run_id)"
-            )
-
-            # Events table (includes step_id column added in V2 migration)
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS events (
-                    event_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-                    sequence INTEGER NOT NULL,
-                    type TEXT NOT NULL,
-                    timestamp TIMESTAMPTZ NOT NULL,
-                    data TEXT NOT NULL DEFAULT '{}',
-                    step_id TEXT
-                )
-            """)
-
-            # Indexes for events
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_events_run_id_sequence ON events(run_id, sequence)"
-            )
-            # Composite index for get_events() with type filter
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_events_run_id_type ON events(run_id, type)"
-            )
-            # NOTE: idx_events_run_id_step_id_type is intentionally NOT created here.
-            # On a pre-v2 database, the step_id column does not yet exist
-            # (CREATE TABLE IF NOT EXISTS above is a no-op on existing tables, so
-            # the new column declaration is ignored). The v2 migration adds the
-            # column AND creates this index — see PostgresMigrationRunner version 2.
-
-            # Steps table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS steps (
-                    step_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-                    step_name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL,
-                    started_at TIMESTAMPTZ,
-                    completed_at TIMESTAMPTZ,
-                    input_args TEXT NOT NULL DEFAULT '[]',
-                    input_kwargs TEXT NOT NULL DEFAULT '{}',
-                    result TEXT,
-                    error TEXT,
-                    retry_count INTEGER DEFAULT 0
-                )
-            """)
-
-            # Indexes for steps
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_steps_run_id ON steps(run_id)")
-
-            # Hooks table (composite PK: run_id + hook_id since hook_id is only unique per run)
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS hooks (
-                    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-                    hook_id TEXT NOT NULL,
-                    token TEXT UNIQUE NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL,
-                    received_at TIMESTAMPTZ,
-                    expires_at TIMESTAMPTZ,
-                    status TEXT NOT NULL,
-                    payload TEXT,
-                    metadata TEXT DEFAULT '{}',
-                    PRIMARY KEY (run_id, hook_id)
-                )
-            """)
-
-            # Indexes for hooks
-            await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_hooks_token ON hooks(token)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_hooks_run_id ON hooks(run_id)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_hooks_status ON hooks(status)")
-
-            # Schedules table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS schedules (
-                    schedule_id TEXT PRIMARY KEY,
-                    workflow_name TEXT NOT NULL,
-                    spec TEXT NOT NULL,
-                    spec_type TEXT NOT NULL,
-                    timezone TEXT,
-                    input_args TEXT NOT NULL DEFAULT '[]',
-                    input_kwargs TEXT NOT NULL DEFAULT '{}',
-                    status TEXT NOT NULL,
-                    overlap_policy TEXT NOT NULL,
-                    next_run_time TIMESTAMPTZ,
-                    last_run_time TIMESTAMPTZ,
-                    running_run_ids TEXT DEFAULT '[]',
-                    metadata TEXT DEFAULT '{}',
-                    created_at TIMESTAMPTZ NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL,
-                    paused_at TIMESTAMPTZ,
-                    deleted_at TIMESTAMPTZ
-                )
-            """)
-
-            # Indexes for schedules
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_schedules_status ON schedules(status)"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_schedules_next_run_time ON schedules(next_run_time)"
-            )
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_schedules_workflow_name ON schedules(workflow_name)"
-            )
-
-            # Cancellation flags table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS cancellation_flags (
-                    run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-                    created_at TIMESTAMPTZ NOT NULL
-                )
-            """)
-
-            # Checkpoints table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS checkpoints (
-                    step_run_id TEXT PRIMARY KEY,
-                    data JSONB NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-            """)
-
-            # Streams table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS streams (
-                    stream_id TEXT PRIMARY KEY,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    metadata JSONB DEFAULT '{}'
-                )
-            """)
-
-            # Signals table — PK is (stream_id, stream_run_id, sequence) so sequences
-            # restart per stream run and queries by run are index-only scans.
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS signals (
-                    stream_run_id TEXT NOT NULL,
-                    sequence INTEGER NOT NULL,
-                    signal_id TEXT NOT NULL,
-                    stream_id TEXT NOT NULL,
-                    signal_type TEXT NOT NULL,
-                    payload JSONB NOT NULL DEFAULT '{}',
-                    published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    source_run_id TEXT,
-                    metadata JSONB DEFAULT '{}',
-                    PRIMARY KEY (stream_id, stream_run_id, sequence)
-                )
-            """)
-            await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_signals_signal_id ON signals(signal_id)"
-            )
-
-            # Stream subscriptions table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS stream_subscriptions (
-                    stream_id TEXT NOT NULL,
-                    step_run_id TEXT NOT NULL,
-                    signal_types JSONB NOT NULL DEFAULT '[]',
-                    status TEXT NOT NULL DEFAULT 'waiting',
-                    stream_run_id TEXT,
-                    parent_run_id TEXT,
-                    parent_hook_token TEXT,
-                    result JSONB,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (stream_id, step_run_id)
-                )
-            """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_subscriptions_status ON stream_subscriptions(stream_id, status)"
-            )
-            # NOTE: idx_subscriptions_stream_run is intentionally NOT created here.
-            # On a pre-v5 database, the stream_run_id column does not yet exist
-            # (CREATE TABLE IF NOT EXISTS above is a no-op on existing tables, so
-            # the new column declarations are ignored). The v5 migration adds the
-            # column AND creates this index idempotently — see PostgresMigrationRunner
-            # version 5. Creating the index here would crash _initialize_schema
-            # before run_migrations() ever gets a chance to run.
-
-            # Scheduled signals table (for schedule_signal() primitive)
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS scheduled_signals (
-                    id TEXT PRIMARY KEY,
-                    stream_id TEXT NOT NULL,
-                    signal_type TEXT NOT NULL,
-                    payload JSONB NOT NULL DEFAULT '{}',
-                    due_at TIMESTAMPTZ NOT NULL,
-                    stream_run_id TEXT,
-                    metadata JSONB DEFAULT '{}',
-                    delivered BOOLEAN NOT NULL DEFAULT FALSE,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-            """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scheduled_signals_due "
-                "ON scheduled_signals(delivered, due_at)"
-            )
-
-            # Signal acknowledgments table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS signal_acknowledgments (
-                    signal_id TEXT NOT NULL,
-                    step_run_id TEXT NOT NULL,
-                    acknowledged_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (signal_id, step_run_id)
-                )
-            """)
 
     async def _get_pool(self) -> asyncpg.Pool:
         """Get the connection pool, connecting/reconnecting if needed.

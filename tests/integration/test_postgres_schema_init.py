@@ -17,30 +17,21 @@ asyncpg = pytest.importorskip("asyncpg")
 
 from pyworkflow.storage.citus import CitusStorageBackend
 from pyworkflow.storage.config import reset_schema_ensured
+from pyworkflow.storage.migrations.base import get_global_registry
 from pyworkflow.storage.postgres import PostgresStorageBackend
 
 CONCURRENT_WORKERS = 12  # the 2026-12-07 KEDA scale-out size
+LATEST = get_global_registry().get_latest_version()
 
 TARGETS = [
     pytest.param(
         PostgresStorageBackend,
         os.getenv("PYWORKFLOW_TEST_POSTGRES_DSN"),
         id="postgres",
-        marks=[
-            pytest.mark.skipif(
-                not os.getenv("PYWORKFLOW_TEST_POSTGRES_DSN"),
-                reason="PYWORKFLOW_TEST_POSTGRES_DSN not set",
-            ),
-            # Pre-existing, unrelated to #813: on an empty plain-Postgres database
-            # PostgresMigrationRunner applies v5 (ALTER TABLE stream_subscriptions)
-            # before _initialize_schema() creates that table, so init never
-            # completes. Strict, so this flips to a failure once that is fixed.
-            pytest.mark.xfail(
-                raises=asyncpg.UndefinedTableError,
-                strict=True,
-                reason="fresh Postgres DB fails migration v5 (pre-existing on main)",
-            ),
-        ],
+        marks=pytest.mark.skipif(
+            not os.getenv("PYWORKFLOW_TEST_POSTGRES_DSN"),
+            reason="PYWORKFLOW_TEST_POSTGRES_DSN not set",
+        ),
     ),
     pytest.param(
         CitusStorageBackend,
@@ -129,6 +120,12 @@ async def test_concurrent_fresh_init_runs_ddl_once(cls, dsn, init_calls):
 
     assert len(calls) == 1
     assert await _is_current(cls, dsn)
+    conn = await asyncpg.connect(dsn)
+    try:
+        versions = await conn.fetch("SELECT version FROM schema_versions ORDER BY version")
+        assert [r["version"] for r in versions] == list(range(1, LATEST + 1))
+    finally:
+        await conn.close()
 
 
 @pytest.mark.asyncio
@@ -145,18 +142,18 @@ async def test_concurrent_start_on_current_schema_issues_no_ddl(cls, dsn, init_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cls", "dsn"), TARGETS)
-async def test_upgrade_with_pending_migration_applies_it(cls, dsn, init_calls):
-    """A release that adds a migration: 12 workers start, it is applied exactly once.
+async def test_upgrade_with_pending_migrations_applies_them(cls, dsn, init_calls):
+    """A release that adds migrations: 12 workers start, they are applied exactly once.
 
-    Simulated by rolling the database back to before v7 (drop the column v7
-    adds and its schema_versions row).
+    Simulated by rolling the database back to v6 (drop the column v7 adds and
+    the v7/v8 schema_versions rows).
     """
     await _drop_schema(dsn)
     await _connect_many(cls, dsn, 1)
     conn = await asyncpg.connect(dsn)
     try:
         await conn.execute("ALTER TABLE stream_subscriptions DROP COLUMN result")
-        await conn.execute("DELETE FROM schema_versions WHERE version = 7")
+        await conn.execute("DELETE FROM schema_versions WHERE version > 6")
     finally:
         await conn.close()
     calls = init_calls(cls)
@@ -170,6 +167,55 @@ async def test_upgrade_with_pending_migration_applies_it(cls, dsn, init_calls):
             "SELECT count(*) FROM information_schema.columns "
             "WHERE table_name = 'stream_subscriptions' AND column_name = 'result'"
         )
-        assert await conn.fetchval("SELECT MAX(version) FROM schema_versions") == 7
+        assert await conn.fetchval("SELECT MAX(version) FROM schema_versions") == LATEST
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cls", "dsn"), TARGETS)
+async def test_baseline_on_complete_schema_issues_no_ddl(cls, dsn, init_calls):
+    """The v8 rollout on a database that already has every table (FlowHunt prod).
+
+    The baseline migration is applied once and only checks the catalog: an
+    event trigger records every DDL command and none may run.
+    """
+    await _drop_schema(dsn)
+    await _connect_many(cls, dsn, 1)
+    conn = await asyncpg.connect(dsn)
+    try:
+        if not await conn.fetchval("SELECT rolsuper FROM pg_roles WHERE rolname = current_user"):
+            pytest.skip("event triggers need a superuser")
+        await conn.execute("DELETE FROM schema_versions WHERE version = 8")
+        await conn.execute("CREATE TABLE IF NOT EXISTS _test_ddl_log (tag TEXT)")
+        await conn.execute("TRUNCATE _test_ddl_log")
+        await conn.execute(
+            """
+            CREATE OR REPLACE FUNCTION _test_log_ddl() RETURNS event_trigger AS $$
+            BEGIN INSERT INTO _test_ddl_log VALUES (tg_tag); END $$ LANGUAGE plpgsql
+            """
+        )
+        await conn.execute(
+            "CREATE EVENT TRIGGER _test_ddl_trigger ON ddl_command_start "
+            "EXECUTE FUNCTION _test_log_ddl()"
+        )
+    finally:
+        await conn.close()
+    calls = init_calls(cls)
+
+    try:
+        await _connect_many(cls, dsn, CONCURRENT_WORKERS)
+    finally:
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute("DROP EVENT TRIGGER IF EXISTS _test_ddl_trigger")
+            ddl = [r["tag"] for r in await conn.fetch("SELECT tag FROM _test_ddl_log")]
+            await conn.execute("DROP TABLE _test_ddl_log")
+            await conn.execute("DROP FUNCTION _test_log_ddl()")
+            version = await conn.fetchval("SELECT MAX(version) FROM schema_versions")
+        finally:
+            await conn.close()
+
+    assert len(calls) == 1
+    assert ddl == []
+    assert version == LATEST

@@ -73,8 +73,9 @@ These are **Tier 3 (high risk)** per `harness.config.json`. All Tier 3 changes r
 
 ## Database Schema Changes
 
-- **Every schema change ships as a new migration; never edit a shipped migration.** Workers skip all DDL when `schema_versions` is at the latest migration, so a change without a version bump never reaches existing databases.
-- CI (`scripts/check_schema_migrations.py`, Lint job) fails a PR that changes schema code without a new migration. Details: `docs/conventions.md` → Database Schema Changes.
+- **Every schema change ships as a new migration; DDL lives only in `*MigrationRunner` classes; never edit a shipped migration.** Workers skip all DDL when `schema_versions` is at the latest migration, so a change outside a new migration never reaches existing databases.
+- Add a schema change as `Migration(version=N+1)` in `pyworkflow/storage/migrations/base.py` plus a `_v<N+1>_*` runner method for each SQL backend. Fresh databases get the latest `baseline=True` migration (v8), then any later ones.
+- CI (`scripts/check_schema_migrations.py`, Lint job) fails a PR that adds DDL outside a migration runner, changes schema code without a new migration, or edits a shipped one. Details: `docs/conventions.md` → Database Schema Changes.
 
 ## Security Constraints
 

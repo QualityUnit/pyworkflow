@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""Fail CI when database schema code changes without a new migration.
+"""Fail CI when a database schema change does not ship as a new migration.
 
-Rule: every schema change ships as a new, higher-numbered migration, and a
-migration that has shipped is never edited. Workers trust ``schema_versions``
-alone to decide whether any DDL is needed (issue #813), so a schema change
-that does not bump the version never reaches an existing database.
+Workers trust ``schema_versions`` alone to decide whether any DDL is needed
+(issue #813): when the database is at the latest migration they run no DDL at
+all. A schema change that is not a new migration therefore never reaches an
+existing database. Two rules make that impossible to get wrong:
 
-The check compares the schema-defining code of a base revision with the
-working tree. Code is compared as normalized ASTs (``ast.unparse``) with
-docstrings and ``logger.*`` calls removed, so comments, formatting and log
-text do not count as schema changes. It fails when:
+1. **Placement.** Schema DDL lives only in ``*MigrationRunner`` classes
+   (or a ``Migration(up_sql=...)`` definition).
+   A DDL string (CREATE/ALTER/DROP TABLE/INDEX/..., Citus distribution calls)
+   anywhere else in ``pyworkflow/`` fails the check, whatever the diff.
+   Strings inside ``raise`` statements and docstrings are ignored.
+   ``UNMANAGED_FILES`` lists the backends that have no migration framework yet.
 
-1. any schema-defining function changed but the latest migration version
-   did not increase;
-2. a migration that exists at the base revision was edited or removed
-   (its ``Migration(...)`` definition or its ``if migration.version == N``
-   branch in a runner's ``apply_migration``).
+2. **Immutability.** Each migration's code is keyed by its version:
+   its ``Migration(...)`` definition, its ``if migration.version == N`` branch
+   in a runner's ``apply_migration``, and runner methods named ``_v<N>_*``.
+   Compared with the base revision:
+
+   - a migration that exists at the base was edited or removed -> fail;
+   - other runner code that contains DDL (e.g. ``ensure_schema_versions_table``)
+     changed while the latest migration version did not increase -> fail;
+   - versioned code for a version that has no ``Migration`` registered -> fail
+     (it would never run).
+
+Code is compared as normalized ASTs (``ast.unparse``) with docstrings and
+``logger.*`` calls removed, so comments, formatting and log text do not count.
 
 Stdlib only; reads the base revision with ``git show``.
 
@@ -27,30 +37,33 @@ from __future__ import annotations
 
 import argparse
 import ast
+import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
+PACKAGE = "pyworkflow"
 MIGRATIONS_FILE = "pyworkflow/storage/migrations/base.py"
+RUNNER_SUFFIX = "MigrationRunner"
 
-# (file, class, method) for every function that issues schema DDL.
-SCHEMA_FUNCTIONS: list[tuple[str, str, str]] = [
-    ("pyworkflow/storage/postgres.py", "PostgresMigrationRunner", "ensure_schema_versions_table"),
-    ("pyworkflow/storage/postgres.py", "PostgresMigrationRunner", "apply_migration"),
-    ("pyworkflow/storage/postgres.py", "PostgresStorageBackend", "_initialize_schema"),
-    ("pyworkflow/storage/citus.py", "CitusMigrationRunner", "apply_migration"),
-    ("pyworkflow/storage/citus.py", "CitusStorageBackend", "_initialize_schema"),
-    ("pyworkflow/storage/citus.py", "CitusStorageBackend", "_distribute_tables"),
-    ("pyworkflow/storage/sqlite.py", "SQLiteMigrationRunner", "ensure_schema_versions_table"),
-    ("pyworkflow/storage/sqlite.py", "SQLiteMigrationRunner", "apply_migration"),
-    ("pyworkflow/storage/sqlite.py", "SQLiteStorageBackend", "_initialize_schema"),
-    ("pyworkflow/storage/mysql.py", "MySQLMigrationRunner", "ensure_schema_versions_table"),
-    ("pyworkflow/storage/mysql.py", "MySQLMigrationRunner", "apply_migration"),
-    ("pyworkflow/storage/mysql.py", "MySQLStorageBackend", "_initialize_schema"),
-]
+# Backends that issue DDL outside a migration framework. Each entry is a known
+# gap, not a precedent: new backends must use a MigrationRunner.
+UNMANAGED_FILES: dict[str, str] = {
+    "pyworkflow/storage/cassandra.py": "Cassandra backend has no migration framework yet",
+}
+
+DDL_PATTERN = re.compile(
+    r"\b(?:CREATE|ALTER|DROP|TRUNCATE)\s+(?:UNIQUE\s+)?"
+    r"(?:TABLE|INDEX|TYPE|SCHEMA|EXTENSION|KEYSPACE|VIEW|MATERIALIZED\s+VIEW|SEQUENCE)\b"
+    r"|\b(?:create_distributed_table|create_reference_table|undistribute_table"
+    r"|alter_distributed_table)\b",
+    re.IGNORECASE,
+)
+VERSIONED_METHOD = re.compile(r"^_v(\d+)_\w+$")
 
 Reader = Callable[[str], "str | None"]
+Fingerprints = dict[str, str]
 
 
 class _Normalize(ast.NodeTransformer):
@@ -95,17 +108,72 @@ def _norm(node: ast.AST) -> str:
     return ast.unparse(_Normalize().visit(node))
 
 
-def _find_method(tree: ast.Module, cls: str, method: str) -> ast.AST | None:
+def _ddl_strings(node: ast.AST) -> list[tuple[ast.Constant, str]]:
+    """(node, matched DDL) for DDL string constants under node.
+
+    Docstrings and strings inside ``raise`` statements (error messages that
+    tell an operator what to run) are not DDL the code issues.
+    """
+    skip: set[int] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Raise):
+            skip.update(id(n) for n in ast.walk(sub))
+        body = getattr(sub, "body", None)
+        if (
+            isinstance(sub, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
+            and isinstance(body, list)
+            and body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+        ):
+            skip.add(id(body[0].value))
+    found = []
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and id(sub) not in skip
+            and (match := DDL_PATTERN.search(sub.value))
+        ):
+            found.append((sub, match.group(0)))
+    return found
+
+
+def _runner_classes(tree: ast.Module) -> Iterable[ast.ClassDef]:
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == cls:
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef) and item.name == method:
-                    return item
-    return None
+        if isinstance(node, ast.ClassDef) and node.name.endswith(RUNNER_SUFFIX):
+            yield node
 
 
-def _version_branches(func: ast.AST) -> tuple[dict[int, str], str]:
-    """Split apply_migration into per-version branches and the shared rest."""
+def _migration_calls(tree: ast.AST) -> Iterable[ast.Call]:
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "Migration"
+        ):
+            yield node
+
+
+def find_misplaced_ddl(path: str, src: str) -> list[str]:
+    """Rule 1: DDL strings in ``src`` that are outside every *MigrationRunner class."""
+    if path in UNMANAGED_FILES:
+        return []
+    tree = ast.parse(src)
+    inside = {id(n) for cls in _runner_classes(tree) for n in ast.walk(cls)}
+    inside.update(id(n) for call in _migration_calls(tree) for n in ast.walk(call))
+    errors = []
+    for node, ddl in _ddl_strings(tree):
+        if id(node) not in inside:
+            errors.append(
+                f"{path}:{node.lineno}: schema DDL ({ddl!r}) outside a *{RUNNER_SUFFIX} class. "
+                "Schema DDL lives only in migrations."
+            )
+    return errors
+
+
+def _version_branches(func: ast.AST) -> dict[int, str]:
+    """The normalized body of each ``if <x>.version == N`` branch."""
     branches: dict[int, str] = {}
     for node in ast.walk(func):
         if not isinstance(node, ast.If):
@@ -122,57 +190,56 @@ def _version_branches(func: ast.AST) -> tuple[dict[int, str], str]:
         ):
             body = ast.Module(body=node.body, type_ignores=[])
             branches[test.comparators[0].value] = _norm(body)
-            node.body = [ast.Pass()]  # leave the shared skeleton without branch bodies
-    return branches, _norm(func)
+    return branches
 
 
-def collect(read: Reader) -> tuple[int, dict[str, str]]:
-    """Return (latest migration version, {key: normalized code}) for one revision."""
-    fingerprints: dict[str, str] = {}
+def collect(read: Reader, paths: Iterable[str]) -> tuple[int, Fingerprints]:
+    """Return (latest migration version, {key: normalized code}) for one revision.
+
+    Keys ending in ``[vN]`` belong to migration N; other keys are runner
+    methods that contain DDL but no version.
+    """
+    fingerprints: Fingerprints = {}
     latest = 0
 
     src = read(MIGRATIONS_FILE)
     if src is not None:
-        for node in ast.walk(ast.parse(src)):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "Migration"
-            ):
-                kw = {k.arg: k.value for k in node.keywords}
-                version = kw.get("version")
-                if isinstance(version, ast.Constant) and isinstance(version.value, int):
-                    latest = max(latest, version.value)
-                    fingerprints[f"migration[v{version.value}]"] = _norm(node)
+        for node in _migration_calls(ast.parse(src)):
+            kw = {k.arg: k.value for k in node.keywords}
+            version = kw.get("version")
+            if isinstance(version, ast.Constant) and isinstance(version.value, int):
+                latest = max(latest, version.value)
+                fingerprints[f"migration[v{version.value}]"] = _norm(node)
 
-    trees: dict[str, ast.Module | None] = {}
-    for path, cls, method in SCHEMA_FUNCTIONS:
-        if path not in trees:
-            text = read(path)
-            trees[path] = ast.parse(text) if text is not None else None
-        tree = trees[path]
-        func = _find_method(tree, cls, method) if tree is not None else None
-        if func is None:
+    for path in sorted(set(paths)):
+        text = read(path)
+        if text is None:
             continue
-        key = f"{cls}.{method}"
-        if method == "apply_migration":
-            branches, rest = _version_branches(func)
-            fingerprints[key] = rest
-            for branch_version, code in branches.items():
-                fingerprints[f"{key}[v{branch_version}]"] = code
-        else:
-            fingerprints[key] = _norm(func)
+        for cls in _runner_classes(ast.parse(text)):
+            for item in cls.body:
+                if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    continue
+                key = f"{path}:{cls.name}.{item.name}"
+                versioned = VERSIONED_METHOD.match(item.name)
+                if versioned:
+                    fingerprints[f"{key}[v{int(versioned.group(1))}]"] = _norm(item)
+                    continue
+                if item.name == "apply_migration":
+                    for branch_version, code in _version_branches(item).items():
+                        fingerprints[f"{key}[v{branch_version}]"] = code
+                    continue
+                if _ddl_strings(item):
+                    fingerprints[key] = _norm(item)
     return latest, fingerprints
 
 
-def _shipped_version(key: str) -> int | None:
-    if key.endswith("]") and "[v" in key:
-        return int(key[key.rindex("[v") + 2 : -1])
-    return None
+def _key_version(key: str) -> int | None:
+    match = re.search(r"\[v(\d+)\]$", key)
+    return int(match.group(1)) if match else None
 
 
-def check(base: tuple[int, dict[str, str]], head: tuple[int, dict[str, str]]) -> list[str]:
-    """Return a list of rule violations (empty when the change is fine)."""
+def check(base: tuple[int, Fingerprints], head: tuple[int, Fingerprints]) -> list[str]:
+    """Rule 2: return the violations between two revisions (empty when fine)."""
     base_latest, base_fp = base
     head_latest, head_fp = head
     errors: list[str] = []
@@ -180,30 +247,42 @@ def check(base: tuple[int, dict[str, str]], head: tuple[int, dict[str, str]]) ->
     if head_latest < base_latest:
         errors.append(f"latest migration went backwards: v{base_latest} -> v{head_latest}")
 
-    changed_schema_code: list[str] = []
+    for key in sorted(head_fp):
+        version = _key_version(key)
+        if version is not None and version > head_latest:
+            errors.append(
+                f"{key}: code for migration v{version}, but no Migration(version={version}) "
+                f"is registered in {MIGRATIONS_FILE}, so it would never run."
+            )
+
+    changed_unversioned: list[str] = []
     for key in sorted(set(base_fp) | set(head_fp)):
         before, after = base_fp.get(key), head_fp.get(key)
-        if before == after or before is None:
-            # Unchanged, or new code (e.g. a new backend's runner) - nothing to compare.
+        if before == after:
             continue
-        version = _shipped_version(key)
-        if version is not None and version <= base_latest:
-            what = "removed" if after is None else "edited"
-            errors.append(
-                f"{key}: migration v{version} has shipped and was {what}. "
-                "Never change a shipped migration; add a new one instead."
-            )
-        elif version is None:
-            changed_schema_code.append(key)
+        version = _key_version(key)
+        if version is not None:
+            if before is not None and version <= base_latest:
+                what = "removed" if after is None else "edited"
+                errors.append(
+                    f"{key}: migration v{version} has shipped and was {what}. "
+                    "Never change a shipped migration; add a new one instead."
+                )
+        else:
+            changed_unversioned.append(key)
 
-    if changed_schema_code and head_latest <= base_latest:
+    if changed_unversioned and head_latest <= base_latest:
         errors.append(
             "schema code changed without a new migration "
-            f"(latest is still v{head_latest}): {', '.join(changed_schema_code)}. "
+            f"(latest is still v{head_latest}): {', '.join(changed_unversioned)}. "
             f"Add migration v{base_latest + 1} that applies this change to existing "
             "databases; workers only run DDL when schema_versions is behind."
         )
     return errors
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
 
 
 def _git_reader(rev: str) -> Reader:
@@ -229,18 +308,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base", required=True, help="git revision to compare against")
     args = parser.parse_args(argv)
 
-    merge_base = subprocess.run(
-        ["git", "merge-base", args.base, "HEAD"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-    root = Path(
-        subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-    )
+    merge_base = _git("merge-base", args.base, "HEAD").strip()
+    root = Path(_git("rev-parse", "--show-toplevel").strip())
 
-    base = collect(_git_reader(merge_base))
-    head = collect(_tree_reader(root))
-    errors = check(base, head)
+    head_paths = sorted(
+        str(p.relative_to(root)) for p in (root / PACKAGE).rglob("*.py") if p.is_file()
+    )
+    base_paths = [
+        p
+        for p in _git("ls-tree", "-r", "--name-only", merge_base, PACKAGE).split()
+        if p.endswith(".py")
+    ]
+
+    head_read = _tree_reader(root)
+    errors: list[str] = []
+    for path in head_paths:
+        src = head_read(path)
+        if src is not None:
+            errors.extend(find_misplaced_ddl(path, src))
+
+    paths = set(head_paths) | set(base_paths)
+    base = collect(_git_reader(merge_base), paths)
+    head = collect(head_read, paths)
+    errors.extend(check(base, head))
     if errors:
         print("Schema migration check FAILED:")
         for err in errors:

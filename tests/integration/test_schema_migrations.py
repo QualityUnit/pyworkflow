@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 import pytest
 
 from pyworkflow.engine.events import Event, EventType
+from pyworkflow.storage.migrations.base import get_global_registry
 from pyworkflow.storage.schemas import RunStatus, WorkflowRun
 from pyworkflow.storage.sqlite import SQLiteStorageBackend
 
@@ -226,7 +227,8 @@ class TestMigrationIdempotency:
             rows = await cursor.fetchall()
 
         versions = [row[0] for row in rows]
-        assert versions == [1, 2, 3, 4, 5, 6, 7], "Each migration should only be recorded once"
+        latest = get_global_registry().get_latest_version()
+        assert versions == list(range(1, latest + 1)), "Each migration should only be recorded once"
 
         await backend.disconnect()
 

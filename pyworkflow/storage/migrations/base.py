@@ -25,6 +25,12 @@ class Migration:
         up_sql: SQL to apply the migration (can be None for Python-based migrations)
         down_sql: SQL to rollback the migration (optional, for future use)
         up_func: Optional Python function for complex migrations (receives connection)
+        baseline: True if this migration creates the complete schema as of its
+            version (every table, index and, on Citus, distribution), creating
+            only what is missing. A fresh database applies the latest baseline
+            and records every earlier version as applied, instead of replaying
+            history. An existing database applies it like any other migration,
+            which fills in anything it lacks.
     """
 
     version: int
@@ -32,6 +38,7 @@ class Migration:
     up_sql: str | None = None
     down_sql: str | None = None
     up_func: Callable[[Any], Any] | None = None
+    baseline: bool = False
 
     def __post_init__(self) -> None:
         if self.version < 1:
@@ -101,6 +108,16 @@ class MigrationRegistry:
             List of migrations with version > current_version, sorted ascending
         """
         return [self._migrations[v] for v in sorted(self._migrations.keys()) if v > current_version]
+
+    def get_latest_baseline(self) -> Migration | None:
+        """
+        Get the highest-versioned baseline migration.
+
+        Returns:
+            The latest migration with ``baseline=True``, or None if there is none
+        """
+        baselines = [m for m in self._migrations.values() if m.baseline]
+        return max(baselines, key=lambda m: m.version) if baselines else None
 
     def get_latest_version(self) -> int:
         """
@@ -253,6 +270,8 @@ class MigrationRunner(ABC):
             runner=runner_name,
         )
 
+        applied: list[AppliedMigration] = []
+
         # If no migrations recorded, check for existing schema
         if current_version == 0:
             has_existing_schema = await self.detect_existing_schema()
@@ -265,6 +284,27 @@ class MigrationRunner(ABC):
                 )
                 await self.record_baseline_version(1, "Baseline: original schema")
                 current_version = 1
+            else:
+                baseline = self.registry.get_latest_baseline()
+                if baseline is not None:
+                    # Fresh database: create the whole schema from the latest
+                    # baseline instead of replaying every migration since v1.
+                    logger.info(
+                        f"MIGRATION: fresh database — applying baseline v{baseline.version}",
+                        runner=runner_name,
+                    )
+                    await self.apply_migration(baseline)
+                    for earlier in self.registry.get_all():
+                        if earlier.version < baseline.version:
+                            await self.record_baseline_version(earlier.version, earlier.description)
+                    applied.append(
+                        AppliedMigration(
+                            version=baseline.version,
+                            applied_at=datetime.now(UTC),
+                            description=baseline.description,
+                        )
+                    )
+                    current_version = baseline.version
 
         # Get and apply pending migrations
         pending = self.registry.get_pending(current_version)
@@ -274,8 +314,6 @@ class MigrationRunner(ABC):
             runner=runner_name,
             current_version=current_version,
         )
-        applied: list[AppliedMigration] = []
-
         for migration in pending:
             logger.info(
                 f"MIGRATION: applying v{migration.version} — {migration.description}",
@@ -397,3 +435,21 @@ _v7_migration = Migration(
     up_sql="SELECT 1",  # Placeholder, actual migration is in backend runners
 )
 register_migration(_v7_migration)
+
+
+# Version 8: Baseline — the complete schema as of v8, and the point where the
+# inline CREATE ... IF NOT EXISTS sweep that every worker used to run on start
+# moved into migrations (issue #813). From here on, migrations are the only
+# place schema DDL lives.
+# - Fresh database: applying v8 creates every table, index and (Citus)
+#   distribution; v1..v7 are recorded as applied without running them.
+# - Existing database (v1..v7): v8 runs after the pending migrations and
+#   creates only what is missing, so a database the old inline sweep kept
+#   complete gets no DDL at all.
+_v8_migration = Migration(
+    version=8,
+    description="Baseline: complete schema; creates any missing table, index or distribution",
+    up_sql="SELECT 1",  # Placeholder, actual migration is in backend runners
+    baseline=True,
+)
+register_migration(_v8_migration)

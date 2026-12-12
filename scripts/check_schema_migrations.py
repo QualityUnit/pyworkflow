@@ -8,9 +8,11 @@ existing database. Two rules make that impossible to get wrong:
 
 1. **Placement.** Schema DDL lives only in ``*MigrationRunner`` classes
    (or a ``Migration(up_sql=...)`` definition).
-   A DDL string (CREATE/ALTER/DROP TABLE/INDEX/..., Citus distribution calls)
-   anywhere else in ``pyworkflow/`` fails the check, whatever the diff.
-   Strings inside ``raise`` statements and docstrings are ignored.
+   A statement carrying DDL (CREATE/ALTER/DROP TABLE/INDEX/..., Citus
+   distribution calls) anywhere else in ``pyworkflow/`` fails the check,
+   whatever the diff. A statement's strings are checked together, so DDL built
+   from fragments counts. Docstrings, ``raise`` messages and ``logger`` calls
+   are ignored.
    ``UNMANAGED_FILES`` lists the backends that have no migration framework yet.
 
 2. **Immutability.** Each migration's code is keyed by its version:
@@ -19,8 +21,10 @@ existing database. Two rules make that impossible to get wrong:
    Compared with the base revision:
 
    - a migration that exists at the base was edited or removed -> fail;
-   - other runner code that contains DDL (e.g. ``ensure_schema_versions_table``)
-     changed while the latest migration version did not increase -> fail;
+   - other runner code that contains DDL (methods such as
+     ``ensure_schema_versions_table``, class attributes, ``apply_migration``
+     outside its version branches) changed while the latest migration version
+     did not increase -> fail;
    - versioned code for a version that has no ``Migration`` registered -> fail
      (it would never run).
 
@@ -37,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import re
 import subprocess
 import sys
@@ -60,6 +65,10 @@ DDL_PATTERN = re.compile(
     r"|alter_distributed_table)\b",
     re.IGNORECASE,
 )
+# Fragments split across a statement's strings, e.g. "{} INDEX ...".format("CREATE").
+# Case-sensitive (SQL style) to keep prose such as "create a table" out.
+DDL_VERB = re.compile(r"\b(?:CREATE|ALTER|DROP|TRUNCATE)\b")
+DDL_OBJECT = re.compile(r"\b(?:TABLE|INDEX|SCHEMA|EXTENSION|KEYSPACE|VIEW|SEQUENCE)\b")
 VERSIONED_METHOD = re.compile(r"^_v(\d+)_\w+$")
 
 Reader = Callable[[str], "str | None"]
@@ -108,34 +117,51 @@ def _norm(node: ast.AST) -> str:
     return ast.unparse(_Normalize().visit(node))
 
 
-def _ddl_strings(node: ast.AST) -> list[tuple[ast.Constant, str]]:
-    """(node, matched DDL) for DDL string constants under node.
+def _statement_strings(stmt: ast.stmt, exclude: set[int]) -> list[str]:
+    """String constants in a statement's own expressions (not nested statements)."""
+    out: list[str] = []
+    for field, value in ast.iter_fields(stmt):
+        if field in ("body", "orelse", "finalbody", "handlers", "cases"):
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            if not isinstance(item, ast.AST):
+                continue
+            for sub in ast.walk(item):
+                if (
+                    isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and id(sub) not in exclude
+                ):
+                    out.append(sub.value)
+    return out
 
-    Docstrings and strings inside ``raise`` statements (error messages that
-    tell an operator what to run) are not DDL the code issues.
+
+def _ddl_statements(node: ast.AST, exclude: set[int] | None = None) -> list[tuple[ast.stmt, str]]:
+    """(statement, matched DDL) for statements under node that carry schema DDL.
+
+    The strings of one statement are checked together, so DDL assembled from
+    fragments (``"CREATE " + "INDEX ..."``, ``"{} INDEX ...".format("CREATE")``)
+    counts too. Bare string statements (docstrings), ``raise`` statements
+    (error messages that tell an operator what to run) and ``logger`` calls
+    are text, not DDL the code issues.
     """
-    skip: set[int] = set()
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Raise):
-            skip.update(id(n) for n in ast.walk(sub))
-        body = getattr(sub, "body", None)
-        if (
-            isinstance(sub, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
-            and isinstance(body, list)
-            and body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-        ):
-            skip.add(id(body[0].value))
+    exclude = exclude or set()
     found = []
-    for sub in ast.walk(node):
-        if (
-            isinstance(sub, ast.Constant)
-            and isinstance(sub.value, str)
-            and id(sub) not in skip
-            and (match := DDL_PATTERN.search(sub.value))
+    for stmt in ast.walk(node):
+        if not isinstance(stmt, ast.stmt) or isinstance(stmt, ast.Raise):
+            continue
+        if isinstance(stmt, ast.Expr) and (
+            isinstance(stmt.value, ast.Constant) or _is_logger_call(stmt)
         ):
-            found.append((sub, match.group(0)))
+            continue
+        text = " ".join(_statement_strings(stmt, exclude))
+        match = DDL_PATTERN.search(text)
+        if match:
+            found.append((stmt, match.group(0)))
+            continue
+        verb, obj = DDL_VERB.search(text), DDL_OBJECT.search(text)
+        if verb and obj:
+            found.append((stmt, f"{verb.group(0)} ... {obj.group(0)}"))
     return found
 
 
@@ -161,19 +187,21 @@ def find_misplaced_ddl(path: str, src: str) -> list[str]:
         return []
     tree = ast.parse(src)
     inside = {id(n) for cls in _runner_classes(tree) for n in ast.walk(cls)}
-    inside.update(id(n) for call in _migration_calls(tree) for n in ast.walk(call))
+    in_migration = {id(n) for call in _migration_calls(tree) for n in ast.walk(call)}
     errors = []
-    for node, ddl in _ddl_strings(tree):
-        if id(node) not in inside:
+    for stmt, ddl in _ddl_statements(tree, exclude=in_migration):
+        if id(stmt) not in inside:
             errors.append(
-                f"{path}:{node.lineno}: schema DDL ({ddl!r}) outside a *{RUNNER_SUFFIX} class. "
+                f"{path}:{stmt.lineno}: schema DDL ({ddl!r}) outside a *{RUNNER_SUFFIX} class. "
                 "Schema DDL lives only in migrations."
             )
     return errors
 
 
-def _version_branches(func: ast.AST) -> dict[int, str]:
-    """The normalized body of each ``if <x>.version == N`` branch."""
+def _version_branches(func: ast.AST) -> tuple[dict[int, str], ast.AST]:
+    """The normalized body of each ``if <x>.version == N`` branch, and a copy of
+    ``func`` with those bodies removed (the code shared by every migration)."""
+    func = copy.deepcopy(func)
     branches: dict[int, str] = {}
     for node in ast.walk(func):
         if not isinstance(node, ast.If):
@@ -189,15 +217,17 @@ def _version_branches(func: ast.AST) -> dict[int, str]:
             and isinstance(test.comparators[0].value, int)
         ):
             body = ast.Module(body=node.body, type_ignores=[])
-            branches[test.comparators[0].value] = _norm(body)
-    return branches
+            branches[test.comparators[0].value] = _norm(copy.deepcopy(body))
+            node.body = [ast.Pass()]
+    return branches, func
 
 
 def collect(read: Reader, paths: Iterable[str]) -> tuple[int, Fingerprints]:
     """Return (latest migration version, {key: normalized code}) for one revision.
 
-    Keys ending in ``[vN]`` belong to migration N; other keys are runner
-    methods that contain DDL but no version.
+    Keys ending in ``[vN]`` belong to migration N; other keys are runner code
+    that contains DDL but no version (methods, class attributes, and the part of
+    ``apply_migration`` outside its version branches).
     """
     fingerprints: Fingerprints = {}
     latest = 0
@@ -216,8 +246,11 @@ def collect(read: Reader, paths: Iterable[str]) -> tuple[int, Fingerprints]:
         if text is None:
             continue
         for cls in _runner_classes(ast.parse(text)):
+            attributes = []
             for item in cls.body:
                 if not isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    if _ddl_statements(item):
+                        attributes.append(item)
                     continue
                 key = f"{path}:{cls.name}.{item.name}"
                 versioned = VERSIONED_METHOD.match(item.name)
@@ -225,11 +258,18 @@ def collect(read: Reader, paths: Iterable[str]) -> tuple[int, Fingerprints]:
                     fingerprints[f"{key}[v{int(versioned.group(1))}]"] = _norm(item)
                     continue
                 if item.name == "apply_migration":
-                    for branch_version, code in _version_branches(item).items():
+                    branches, shared = _version_branches(item)
+                    for branch_version, code in branches.items():
                         fingerprints[f"{key}[v{branch_version}]"] = code
+                    if _ddl_statements(shared):
+                        fingerprints[key] = _norm(shared)
                     continue
-                if _ddl_strings(item):
+                if _ddl_statements(item):
                     fingerprints[key] = _norm(item)
+            if attributes:
+                fingerprints[f"{path}:{cls.name}.<class attributes>"] = _norm(
+                    ast.Module(body=attributes, type_ignores=[])
+                )
     return latest, fingerprints
 
 
@@ -247,9 +287,10 @@ def check(base: tuple[int, Fingerprints], head: tuple[int, Fingerprints]) -> lis
     if head_latest < base_latest:
         errors.append(f"latest migration went backwards: v{base_latest} -> v{head_latest}")
 
+    registered = {v for key in head_fp if key.startswith("migration[") and (v := _key_version(key))}
     for key in sorted(head_fp):
         version = _key_version(key)
-        if version is not None and version > head_latest:
+        if version is not None and version not in registered:
             errors.append(
                 f"{key}: code for migration v{version}, but no Migration(version={version}) "
                 f"is registered in {MIGRATIONS_FILE}, so it would never run."

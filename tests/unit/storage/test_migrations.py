@@ -275,8 +275,31 @@ class TestMigrationRunner:
         applied = await mock_runner.run_migrations()
 
         assert mock_runner.applied_migrations == [3, 4]
-        assert mock_runner.recorded_versions == [1, 2]
+        assert mock_runner.recorded_versions == [2, 1]
         assert [a.version for a in applied] == [3, 4]
+
+    @pytest.mark.asyncio
+    async def test_fresh_bootstrap_interrupted_in_baseline_retries_baseline(self, mock_runner):
+        """Earlier versions are stamped before the baseline runs, so a crash inside
+        the baseline leaves version 2 (not an unversioned schema), and the next start
+        re-applies the idempotent baseline instead of replaying history."""
+        self._register_with_baseline(mock_runner)
+        original_apply = mock_runner.apply_migration
+
+        async def crash(migration):
+            mock_runner.has_existing_schema = True  # some tables were created
+            raise RuntimeError("process died")
+
+        mock_runner.apply_migration = crash
+        with pytest.raises(RuntimeError):
+            await mock_runner.run_migrations()
+        assert mock_runner.current_version == 2
+
+        mock_runner.apply_migration = original_apply
+        await mock_runner.run_migrations()
+
+        assert mock_runner.applied_migrations == [3, 4]
+        assert mock_runner.recorded_versions == [2, 1]
 
     @pytest.mark.asyncio
     async def test_existing_database_applies_baseline_as_catch_up(self, mock_runner):

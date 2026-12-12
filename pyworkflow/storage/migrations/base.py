@@ -293,10 +293,18 @@ class MigrationRunner(ABC):
                         f"MIGRATION: fresh database — applying baseline v{baseline.version}",
                         runner=runner_name,
                     )
+                    # Stamp the earlier versions first, highest first: from the
+                    # first row on, MAX(version) is baseline - 1, so a process that
+                    # dies at any point leaves a database whose next start simply
+                    # (re)applies the idempotent baseline. Applying the baseline
+                    # first could instead leave tables with no version rows, which
+                    # the next start would mistake for a pre-versioning schema.
+                    earlier_versions = [
+                        m for m in self.registry.get_all() if m.version < baseline.version
+                    ]
+                    for earlier in reversed(earlier_versions):
+                        await self.record_baseline_version(earlier.version, earlier.description)
                     await self.apply_migration(baseline)
-                    for earlier in self.registry.get_all():
-                        if earlier.version < baseline.version:
-                            await self.record_baseline_version(earlier.version, earlier.description)
                     applied.append(
                         AppliedMigration(
                             version=baseline.version,

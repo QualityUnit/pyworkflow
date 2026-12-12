@@ -57,7 +57,15 @@ class SQLiteMigrationRunner(MigrationRunner):
         self._db = db
 
     async def ensure_schema_versions_table(self) -> None:
-        """Create schema_versions table if it doesn't exist."""
+        """Create schema_versions table if it doesn't exist.
+
+        Checks the catalog first, so a started database gets no DDL at all.
+        """
+        async with self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'"
+        ) as cursor:
+            if await cursor.fetchone():
+                return
         await self._db.execute("""
             CREATE TABLE IF NOT EXISTS schema_versions (
                 version INTEGER PRIMARY KEY,

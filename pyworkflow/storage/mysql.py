@@ -56,8 +56,17 @@ class MySQLMigrationRunner(MigrationRunner):
         self._pool = pool
 
     async def ensure_schema_versions_table(self) -> None:
-        """Create schema_versions table if it doesn't exist."""
+        """Create schema_versions table if it doesn't exist.
+
+        Checks the catalog first, so a started database gets no DDL at all.
+        """
         async with self._pool.acquire() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = DATABASE() AND table_name = 'schema_versions'"
+            )
+            if await cur.fetchone():
+                return
             await cur.execute("""
                 CREATE TABLE IF NOT EXISTS schema_versions (
                     version INT PRIMARY KEY,

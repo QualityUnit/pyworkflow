@@ -265,3 +265,68 @@ def test_current_repo_migrations_are_tracked():
     for key in fingerprints:
         version = csm._key_version(key)
         assert version is None or version <= latest, key
+
+
+# --- evasions found by the E2E review ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'DDL = "CREATE " + "INDEX IF NOT EXISTS idx_x ON events(x)"',
+        'DDL = "{} INDEX IF NOT EXISTS idx_x ON events(x)".format("CREATE")',
+        'DDL = getattr("{} TABLE t (x INT)", "format")("CREATE")',
+        'async def up(conn):\n    await conn.execute("ALTER " + "TABLE events ADD x INT")',
+    ],
+)
+def test_ddl_assembled_from_fragments_fails(snippet):
+    src = textwrap.dedent(BASE_POSTGRES) + "\n" + snippet + "\n"
+    assert len(csm.find_misplaced_ddl(POSTGRES, src)) == 1
+
+
+def test_prose_and_log_lines_are_not_ddl():
+    src = textwrap.dedent(BASE_POSTGRES) + textwrap.dedent(
+        """
+        def f(kind):
+            logger.info(f"Will CREATE the TABLE for {kind}")
+            msg = "could not create the run for " + kind
+            return msg
+        """
+    )
+    assert csm.find_misplaced_ddl(POSTGRES, src) == []
+
+
+def test_runner_class_attribute_ddl_change_needs_new_migration():
+    base = BASE_POSTGRES.replace(
+        "class PostgresMigrationRunner:\n",
+        'class PostgresMigrationRunner:\n    EXTRA = "CREATE INDEX IF NOT EXISTS i ON t(a)"\n\n',
+    )
+    head = base.replace("ON t(a)", "ON t(a, b)")
+    before = _collect({MIGRATIONS: BASE_MIGRATIONS, POSTGRES: base})
+    after = _collect({MIGRATIONS: BASE_MIGRATIONS, POSTGRES: head})
+    errors = csm.check(before, after)
+    assert len(errors) == 1 and "<class attributes>" in errors[0]
+
+
+def test_apply_migration_ddl_outside_version_branches_needs_new_migration():
+    head = BASE_POSTGRES.replace(
+        '            await conn.execute("INSERT',
+        '            await conn.execute("CREATE INDEX IF NOT EXISTS i ON t(a)")\n'
+        '            await conn.execute("INSERT',
+    )
+    errors = _check(head)
+    assert len(errors) == 1
+    assert "apply_migration" in errors[0] and "without a new migration" in errors[0]
+
+
+def test_code_for_unregistered_version_below_latest_fails():
+    migrations = (
+        BASE_MIGRATIONS + '_v11 = Migration(version=11, description="x", up_sql="SELECT 1")\n'
+    )
+    head = BASE_POSTGRES.replace(
+        "\n\nclass PostgresStorageBackend:",
+        '\n    async def _v10_foo(self, conn):\n        await conn.execute("CREATE INDEX i ON t(a)")'
+        "\n\n\nclass PostgresStorageBackend:",
+    )
+    errors = _check(head, migrations)
+    assert any("no Migration(version=10) is registered" in e for e in errors)

@@ -54,11 +54,27 @@ TARGETS = [
 ]
 
 
-async def _drop_schema(dsn: str, cls: type[PostgresStorageBackend]) -> None:
+PYWORKFLOW_TABLES = (
+    "workflow_runs",
+    "events",
+    "steps",
+    "hooks",
+    "schedules",
+    "cancellation_flags",
+    "checkpoints",
+    "streams",
+    "signals",
+    "stream_subscriptions",
+    "scheduled_signals",
+    "signal_acknowledgments",
+    "schema_versions",
+)
+
+
+async def _drop_schema(dsn: str) -> None:
     conn = await asyncpg.connect(dsn)
     try:
-        tables = [r for r in cls._SCHEMA_RELATIONS if not r.startswith("idx_")]
-        for table in tables:
+        for table in PYWORKFLOW_TABLES:
             await conn.execute(f'DROP TABLE IF EXISTS "{table}" CASCADE')
     finally:
         await conn.close()
@@ -106,7 +122,7 @@ async def _is_current(cls, dsn: str) -> bool:
 @pytest.mark.parametrize(("cls", "dsn"), TARGETS)
 async def test_concurrent_fresh_init_runs_ddl_once(cls, dsn, init_calls):
     """12 workers start at once on an empty database: one runs DDL, all succeed."""
-    await _drop_schema(dsn, cls)
+    await _drop_schema(dsn)
     calls = init_calls(cls)
 
     await _connect_many(cls, dsn, CONCURRENT_WORKERS)
@@ -118,7 +134,7 @@ async def test_concurrent_fresh_init_runs_ddl_once(cls, dsn, init_calls):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cls", "dsn"), TARGETS)
 async def test_concurrent_start_on_current_schema_issues_no_ddl(cls, dsn, init_calls):
-    await _drop_schema(dsn, cls)
+    await _drop_schema(dsn)
     await _connect_many(cls, dsn, 1)
     calls = init_calls(cls)
 
@@ -129,13 +145,18 @@ async def test_concurrent_start_on_current_schema_issues_no_ddl(cls, dsn, init_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cls", "dsn"), TARGETS)
-async def test_upgrade_with_missing_index_applies_it(cls, dsn, init_calls):
-    """An index added by a new release is created on an existing database."""
-    await _drop_schema(dsn, cls)
+async def test_upgrade_with_pending_migration_applies_it(cls, dsn, init_calls):
+    """A release that adds a migration: 12 workers start, it is applied exactly once.
+
+    Simulated by rolling the database back to before v7 (drop the column v7
+    adds and its schema_versions row).
+    """
+    await _drop_schema(dsn)
     await _connect_many(cls, dsn, 1)
     conn = await asyncpg.connect(dsn)
     try:
-        await conn.execute("DROP INDEX idx_runs_status")
+        await conn.execute("ALTER TABLE stream_subscriptions DROP COLUMN result")
+        await conn.execute("DELETE FROM schema_versions WHERE version = 7")
     finally:
         await conn.close()
     calls = init_calls(cls)
@@ -145,6 +166,10 @@ async def test_upgrade_with_missing_index_applies_it(cls, dsn, init_calls):
     assert len(calls) == 1
     conn = await asyncpg.connect(dsn)
     try:
-        assert await conn.fetchval("SELECT to_regclass('idx_runs_status') IS NOT NULL")
+        assert await conn.fetchval(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name = 'stream_subscriptions' AND column_name = 'result'"
+        )
+        assert await conn.fetchval("SELECT MAX(version) FROM schema_versions") == 7
     finally:
         await conn.close()

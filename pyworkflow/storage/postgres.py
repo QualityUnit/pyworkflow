@@ -278,45 +278,6 @@ class PostgresStorageBackend(StorageBackend):
     indexes for efficient querying and connection pooling for performance.
     """
 
-    # Every table and index that _initialize_schema() creates. connect() skips
-    # all DDL when these all exist and schema_versions is at the latest
-    # migration. A new index added to _initialize_schema() must be listed here
-    # too (tests/unit/backends/test_schema_init_lock.py enforces it), otherwise
-    # existing databases would never get it.
-    _SCHEMA_RELATIONS: tuple[str, ...] = (
-        "schema_versions",
-        "workflow_runs",
-        "idx_runs_status",
-        "idx_runs_workflow_name",
-        "idx_runs_created_at",
-        "idx_runs_created_at_run_id",
-        "idx_runs_idempotency_key",
-        "idx_runs_parent_run_id",
-        "events",
-        "idx_events_run_id_sequence",
-        "idx_events_run_id_type",
-        "steps",
-        "idx_steps_run_id",
-        "hooks",
-        "idx_hooks_token",
-        "idx_hooks_run_id",
-        "idx_hooks_status",
-        "schedules",
-        "idx_schedules_status",
-        "idx_schedules_next_run_time",
-        "idx_schedules_workflow_name",
-        "cancellation_flags",
-        "checkpoints",
-        "streams",
-        "signals",
-        "idx_signals_signal_id",
-        "stream_subscriptions",
-        "idx_subscriptions_status",
-        "scheduled_signals",
-        "idx_scheduled_signals_due",
-        "signal_acknowledgments",
-    )
-
     def __init__(
         self,
         dsn: str | None = None,
@@ -442,17 +403,15 @@ class PostgresStorageBackend(StorageBackend):
             self._initialized = False
 
     async def _schema_is_current(self, conn: asyncpg.Connection) -> bool:
-        """Return True if every schema relation exists and all migrations are applied.
+        """Return True if schema_versions is at the latest registered migration.
 
-        Read-only catalog lookups, so it takes no DDL locks. ``to_regclass``
-        resolves names through search_path, the same way the unqualified DDL
-        in _initialize_schema() does.
+        schema_versions is the single source of truth for the schema: every
+        schema change ships as a new migration (enforced in CI by
+        scripts/check_schema_migrations.py), so a database at the latest
+        version has nothing left to apply. One read-only query, no DDL locks.
         """
-        missing = await conn.fetchval(
-            "SELECT count(*) FROM unnest($1::text[]) AS rel WHERE to_regclass(rel) IS NULL",
-            list(self._SCHEMA_RELATIONS),
-        )
-        if missing:
+        exists = await conn.fetchval("SELECT to_regclass('schema_versions') IS NOT NULL")
+        if not exists:
             return False
         version = await conn.fetchval("SELECT COALESCE(MAX(version), 0) FROM schema_versions")
         return bool(version >= get_global_registry().get_latest_version())
@@ -460,7 +419,8 @@ class PostgresStorageBackend(StorageBackend):
     async def _ensure_schema(self) -> None:
         """Bring the schema up to date with no DDL when it already is (issue #813).
 
-        1. Check the catalog. If the schema is current, issue no DDL at all.
+        1. Read schema_versions. If it is at the latest migration, issue no
+           DDL at all.
         2. Otherwise take a transaction-level advisory lock on a dedicated
            connection, so concurrent processes against one database run
            schema init one at a time. Re-check under the lock: the process

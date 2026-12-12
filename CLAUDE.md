@@ -71,6 +71,11 @@ Changes to these paths require additional test coverage and **human review**:
 
 These are **Tier 3 (high risk)** per `harness.config.json`. All Tier 3 changes require: lint + type-check + full test suite + review-agent sign-off + manual human review.
 
+## Database Schema Changes
+
+- **Every schema change ships as a new migration; never edit a shipped migration.** Workers skip all DDL when `schema_versions` is at the latest migration, so a change without a version bump never reaches existing databases.
+- CI (`scripts/check_schema_migrations.py`, Lint job) fails a PR that changes schema code without a new migration. Details: `docs/conventions.md` → Database Schema Changes.
+
 ## Security Constraints
 
 - Never commit secrets, API keys, `.env` files, or credentials

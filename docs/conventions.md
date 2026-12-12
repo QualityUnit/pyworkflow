@@ -182,6 +182,17 @@ storage = InMemoryStorageBackend()
 
 Do not disable ruff or mypy rules without a code comment explaining why.
 
+## Database Schema Changes
+
+**Every schema change ships as a new migration. Shipped migrations are never edited.**
+
+Workers decide whether to run any DDL by reading `schema_versions` alone (issue #813): when it is at the latest registered migration, `connect()` issues no DDL. A schema change that does not bump the version never reaches an existing database.
+
+- Adding or changing a table, column, index, constraint or Citus distribution: register `Migration(version=N+1, ...)` in `pyworkflow/storage/migrations/base.py` and implement it in each runner's `apply_migration` (`if migration.version == N+1:`) for Postgres, Citus, SQLite and MySQL. Keep the DDL idempotent (`IF NOT EXISTS`) and use top-level statements on Citus so they propagate to shards.
+- If you also add the change to a backend's `_initialize_schema()` (so fresh databases get it), it still needs the migration.
+- Never edit or remove an existing migration or its `apply_migration` branch. Fix a shipped migration with a new one.
+- CI enforces this: `scripts/check_schema_migrations.py` runs in the Lint job on every PR and fails when schema code changed without a new migration, or when a shipped migration was edited. Comments, docstrings, log lines and formatting don't count. Run it locally with `python scripts/check_schema_migrations.py --base origin/main`.
+
 ## Git Workflow
 
 ### Branch Naming

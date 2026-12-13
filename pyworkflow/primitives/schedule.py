@@ -40,7 +40,23 @@ from pyworkflow.storage.schemas import (
     ScheduleSpec,
     ScheduleStatus,
 )
-from pyworkflow.utils.schedule import apply_jitter_and_end_at, calculate_next_run_time
+from pyworkflow.utils.schedule import (
+    apply_jitter_and_end_at,
+    calculate_next_run_time,
+    set_next_run_time_or_pause,
+    validate_schedule_spec,
+)
+
+
+def _validate_spec(spec: ScheduleSpec) -> None:
+    """
+    Check a spec against the schedule limits (see validate_schedule_spec), with
+    the allow_schedule_seconds opt-in from the PyWorkflow config.
+    """
+    from pyworkflow.config import get_config
+
+    allow_seconds = getattr(get_config(), "allow_schedule_seconds", False) is True
+    validate_schedule_spec(spec, allow_seconds=allow_seconds)
 
 
 def _first_run_time(spec: ScheduleSpec) -> datetime | None:
@@ -87,7 +103,9 @@ async def create_schedule(
         Created Schedule
 
     Raises:
-        ValueError: If workflow not found or invalid spec
+        ValueError: If workflow not found
+        InvalidScheduleError: If the spec is invalid or breaks a schedule limit
+            (see pyworkflow.utils.schedule.validate_schedule_spec)
 
     Examples:
         # Every day at 9 AM
@@ -123,16 +141,7 @@ async def create_schedule(
     if not workflow_meta:
         raise ValueError(f"Workflow '{workflow_name}' not found in registry")
 
-    # Validate spec
-    if not spec.cron and not spec.interval and not spec.calendar:
-        raise InvalidScheduleError("Schedule spec must have cron, interval, or calendar")
-
-    # Validate cron expression if provided
-    if spec.cron:
-        from pyworkflow.utils.schedule import validate_cron_expression
-
-        if not validate_cron_expression(spec.cron):
-            raise InvalidScheduleError(f"Invalid cron expression: {spec.cron}")
+    _validate_spec(spec)
 
     # Calculate first run time (rejects a cron with no future run)
     next_run_time = _first_run_time(spec)
@@ -244,6 +253,7 @@ async def update_schedule(
 
     Raises:
         ValueError: If schedule not found
+        InvalidScheduleError: If the new spec is invalid or breaks a schedule limit
     """
     if storage is None:
         from pyworkflow.config import get_config
@@ -258,11 +268,7 @@ async def update_schedule(
         raise ValueError(f"Schedule not found: {schedule_id}")
 
     if spec is not None:
-        if spec.cron:
-            from pyworkflow.utils.schedule import validate_cron_expression
-
-            if not validate_cron_expression(spec.cron):
-                raise InvalidScheduleError(f"Invalid cron expression: {spec.cron}")
+        _validate_spec(spec)
         # Recalculate next run time (rejects a cron with no future run)
         next_run_time = _first_run_time(spec)
         schedule.spec = spec
@@ -324,7 +330,9 @@ async def resume_schedule(
     """
     Resume a paused schedule.
 
-    Recalculates the next run time from now.
+    Recalculates the next run time from now. The spec must meet the same limits
+    as a new one, so a schedule paused because its spec could not produce a next
+    run time needs update_schedule() with a valid spec first.
 
     Args:
         schedule_id: Schedule identifier
@@ -335,6 +343,7 @@ async def resume_schedule(
 
     Raises:
         ValueError: If schedule not found
+        InvalidScheduleError: If the schedule's spec breaks a schedule limit
     """
     if storage is None:
         from pyworkflow.config import get_config
@@ -348,9 +357,11 @@ async def resume_schedule(
     if not schedule:
         raise ValueError(f"Schedule not found: {schedule_id}")
 
+    _validate_spec(schedule.spec)
+    next_run_time = calculate_next_run_time(schedule.spec)
     schedule.status = ScheduleStatus.ACTIVE
     schedule.updated_at = datetime.now(UTC)
-    schedule.next_run_time = calculate_next_run_time(schedule.spec)
+    schedule.next_run_time = next_run_time
     await storage.update_schedule(schedule)
 
     logger.bind(
@@ -408,6 +419,8 @@ async def trigger_schedule(
 
     Raises:
         ValueError: If schedule not found
+        InvalidScheduleError: If the schedule's spec cannot produce a next run
+            time. The schedule is paused and the workflow is not started.
     """
     if storage is None:
         from pyworkflow.config import get_config
@@ -420,6 +433,16 @@ async def trigger_schedule(
     schedule = await storage.get_schedule(schedule_id)
     if not schedule:
         raise ValueError(f"Schedule not found: {schedule_id}")
+
+    # Compute the next run before starting anything. A stored spec that can't
+    # produce one pauses the schedule; starting first would leave it due, so
+    # the scheduler would start the workflow again on every tick.
+    now = datetime.now(UTC)
+    if not set_next_run_time_or_pause(schedule, last_run=now, now=now):
+        await storage.update_schedule(schedule)
+        raise InvalidScheduleError(
+            f"Schedule {schedule_id} was paused: its spec cannot produce a next run time"
+        )
 
     # Get workflow function
     workflow_meta = get_workflow(schedule.workflow_name)
@@ -443,11 +466,9 @@ async def trigger_schedule(
         **kwargs,
     )
 
-    # Update schedule stats
-    now = datetime.now(UTC)
+    # Update schedule stats (next_run_time was set above)
     schedule.last_run_at = now
     schedule.total_runs += 1
-    schedule.next_run_time = calculate_next_run_time(schedule.spec, last_run=now, now=now)
     await storage.update_schedule(schedule)
 
     logger.bind(run_id=run_id).info(f"Manually triggered schedule: {schedule_id}")

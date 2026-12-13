@@ -15,6 +15,7 @@ Supports multiple runtimes:
 
 import functools
 import hashlib
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -104,17 +105,34 @@ def step(
         async def quick_transform(data: dict):
             # Executes inline even when runtime is Celery
             return {k: v.upper() for k, v in data.items()}
+
+    Stable step ids:
+        A step's id (its replay and result-cache key) is derived from its
+        arguments. A caller can set it instead with the reserved keyword
+        ``_pyworkflow_step_id`` (or ``step_id``, unless the step declares a
+        parameter of that name, which then receives the value like any other
+        argument). Don't call a step with ``**untrusted_dict``: the dict
+        could set the step id.
+
+            await fetch_daily_rates(today(), _pyworkflow_step_id="rates")
     """
 
     def decorator(func: Callable) -> Callable:
         step_name = name or func.__name__
+        # A step with its own 'step_id' parameter receives that argument; only
+        # the un-collidable reserved kwarg overrides its step id.
+        declares_step_id = _declares_keyword_parameter(func, "step_id")
 
         @functools.wraps(func)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            # Extract reserved 'step_id' kwarg if provided (for stable caching)
+            # Extract the reserved step id override if provided (for stable caching).
             # This allows callers to specify a stable step_id when arguments contain
             # dynamic values (e.g., timestamps) that would otherwise break replay.
-            step_id_override = kwargs.pop("step_id", None)
+            step_id_override = kwargs.pop(STEP_ID_OVERRIDE_KWARG, None)
+            if not declares_step_id:
+                legacy_override = kwargs.pop("step_id", None)
+                if step_id_override is None:
+                    step_id_override = legacy_override
 
             # Check if running in AWS Durable Lambda context
             aws_ctx = _get_aws_context()
@@ -574,13 +592,30 @@ def _get_retry_delay(retry_delay: str | int | list[int], attempt: int) -> float:
         return 1
 
 
+#: Reserved keyword that sets a step's id when calling it (see ``step``).
+STEP_ID_OVERRIDE_KWARG = "_pyworkflow_step_id"
+
+
+def _declares_keyword_parameter(func: Callable, name: str) -> bool:
+    """True if ``func`` has a parameter ``name`` that can be passed by keyword."""
+    try:
+        parameter = inspect.signature(func).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def _get_or_generate_step_id(
     step_name: str, args: tuple, kwargs: dict, step_id_override: str | None = None
 ) -> str:
     """
     Get step ID from override parameter or generate from arguments.
 
-    If step_id_override is provided (via reserved 'step_id' kwarg), use that
+    If step_id_override is provided (via the reserved '_pyworkflow_step_id'
+    kwarg, or 'step_id' for a step without a parameter of that name), use that
     for stable caching. Otherwise, fall back to deterministic argument-based
     generation.
 
@@ -592,7 +627,7 @@ def _get_or_generate_step_id(
         step_name: Step name
         args: Positional arguments
         kwargs: Keyword arguments
-        step_id_override: Optional step ID override from reserved 'step_id' kwarg
+        step_id_override: Optional step ID override from the reserved kwarg
 
     Returns:
         Step ID (either from override or generated from arguments)

@@ -145,7 +145,7 @@ class PyWorkflowScheduler(Scheduler):
     async def _process_due_schedules(self) -> None:
         """Process all schedules that are due to run."""
         from pyworkflow.celery.tasks import execute_scheduled_workflow_task
-        from pyworkflow.utils.schedule import calculate_next_run_time
+        from pyworkflow.utils.schedule import set_next_run_time_or_pause
 
         storage = self._get_storage()
         if storage is None:
@@ -162,18 +162,21 @@ class PyWorkflowScheduler(Scheduler):
 
         for schedule in due_schedules:
             try:
+                # Calculate the next run time before anything else. A stored spec
+                # that can't produce one (e.g. an interval of "0s" saved before
+                # specs were validated) pauses the schedule instead of failing,
+                # and staying due, on every tick.
+                if not set_next_run_time_or_pause(
+                    schedule, last_run=schedule.next_run_time, now=now
+                ):
+                    await storage.update_schedule(schedule)
+                    continue
+                next_run_time = schedule.next_run_time
+
                 should_run, reason = await self._check_overlap_policy(schedule, storage)
 
                 if should_run:
-                    # Calculate next run time before triggering
-                    next_run_time = calculate_next_run_time(
-                        schedule.spec,
-                        last_run=schedule.next_run_time,
-                        now=now,
-                    )
-
                     # Update next_run_time immediately to prevent duplicate triggers
-                    schedule.next_run_time = next_run_time
                     schedule.updated_at = datetime.now(UTC)
                     await storage.update_schedule(schedule)
 
@@ -196,14 +199,8 @@ class PyWorkflowScheduler(Scheduler):
                         next_run=next_run_time.isoformat() if next_run_time else None,
                     ).info(f"Triggered scheduled workflow: {schedule.workflow_name}")
                 else:
-                    # Record skip and update next run time
+                    # Record skip (next_run_time was advanced above)
                     schedule.skipped_runs += 1
-                    next_run_time = calculate_next_run_time(
-                        schedule.spec,
-                        last_run=schedule.next_run_time,
-                        now=now,
-                    )
-                    schedule.next_run_time = next_run_time
                     schedule.updated_at = datetime.now(UTC)
                     await storage.update_schedule(schedule)
 

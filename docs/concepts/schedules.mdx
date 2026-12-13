@@ -181,6 +181,28 @@ spec = ScheduleSpec(
 | `month` | `int \| None` | Month (1-12) |
 | `day_of_week` | `int \| None` | Day of week (0-6, Sunday=0) |
 
+### Limits
+
+`create_schedule()`, `update_schedule()` and `resume_schedule()` reject a spec
+that breaks these limits with `InvalidScheduleError`:
+
+| Limit | Value |
+|-------|-------|
+| Minimum interval | `10s` (`1s` with `allow_schedule_seconds`) |
+| Maximum interval and jitter | `366d` |
+| Cron | Fires at most once a minute: a seconds field (the optional sixth field) must be a single number, unless `allow_schedule_seconds` is enabled. At most 256 characters. |
+| Durations | ASCII digits and a unit (`s`, `m`, `h`, `d`, `w`) |
+| Calendar | At most 100 entries, each field in range, and a day that its month can have |
+| Timezone | A known IANA name |
+
+Enable sub-minute schedules with `pyworkflow.configure(allow_schedule_seconds=True)`,
+`allow_schedule_seconds: true` in `pyworkflow.config.yaml`, or
+`PYWORKFLOW_ALLOW_SCHEDULE_SECONDS=true`.
+
+A schedule stored before these checks existed whose spec can't produce a next run
+time (for example `interval="0s"`) is paused, with an error in the scheduler log,
+instead of failing on every scheduler tick. Update its spec, then resume it.
+
 ## Overlap Policies
 
 When a schedule triggers while a previous run is still executing, the overlap policy determines what happens:
@@ -739,7 +761,7 @@ Schedules can be in one of three states:
 | Status | Description |
 |--------|-------------|
 | `ACTIVE` | Schedule is running and will trigger at `next_run_time` |
-| `PAUSED` | Schedule is temporarily stopped, no runs will trigger |
+| `PAUSED` | Schedule is temporarily stopped, no runs will trigger. Also set by the scheduler when the spec can't produce a next run time |
 | `DELETED` | Schedule has been soft-deleted |
 
 ## Monitoring

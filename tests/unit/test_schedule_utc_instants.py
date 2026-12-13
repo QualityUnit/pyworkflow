@@ -157,16 +157,26 @@ async def test_activation_propagates_storage_value_error(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["create", "update"])
-async def test_expired_cron_does_not_parse_jitter(operation, clock, target):
+async def test_expired_cron_still_validates_jitter(operation, clock, target):
+    # Every field of a new or changed spec is validated (#846), even one the
+    # first next-run computation would not reach.
     storage = InMemoryStorageBackend()
     spec = ScheduleSpec(cron="0 9 * * *", end_at=clock.instant - timedelta(days=1), jitter="bad")
     if operation == "update":
         await primitives.create_schedule(
             target, ScheduleSpec(cron="0 9 * * *"), schedule_id="review", storage=storage
         )
-        saved = await primitives.update_schedule("review", spec=spec, storage=storage)
+        with pytest.raises(ValueError, match="Invalid schedule jitter"):
+            await primitives.update_schedule("review", spec=spec, storage=storage)
     else:
-        saved = await primitives.create_schedule(target, spec, storage=storage)
+        with pytest.raises(ValueError, match="Invalid schedule jitter"):
+            await primitives.create_schedule(target, spec, storage=storage)
+
+
+@pytest.mark.asyncio
+async def test_expired_cron_with_valid_jitter_has_no_next_run(clock, target):
+    spec = ScheduleSpec(cron="0 9 * * *", end_at=clock.instant - timedelta(days=1), jitter="30s")
+    saved = await primitives.create_schedule(target, spec, storage=InMemoryStorageBackend())
     assert saved.next_run_time is None
 
 

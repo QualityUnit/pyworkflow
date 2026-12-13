@@ -122,6 +122,16 @@ def _load_allow_legacy_hook_tokens(yaml_config: dict[str, Any], *, use_env: bool
     return False
 
 
+def _load_allow_schedule_seconds(yaml_config: dict[str, Any], *, use_env: bool) -> bool:
+    """Resolve allow_schedule_seconds: env var > YAML > False."""
+    env_value = os.getenv("PYWORKFLOW_ALLOW_SCHEDULE_SECONDS") if use_env else None
+    if env_value is not None:
+        return _parse_bool(env_value, "PYWORKFLOW_ALLOW_SCHEDULE_SECONDS")
+    if yaml_config.get("allow_schedule_seconds") is not None:
+        return _parse_bool(yaml_config["allow_schedule_seconds"], "allow_schedule_seconds")
+    return False
+
+
 def _load_yaml_config() -> dict[str, Any]:
     """
     Load configuration from pyworkflow.config.yaml in current directory.
@@ -176,6 +186,10 @@ class PyWorkflowConfig:
             created before hook tokens carried one (default: False). Enable only while
             draining such hooks after an upgrade; hooks created since always require
             their secret.
+        allow_schedule_seconds: Accept schedule specs that fire more often than once a
+            minute: a cron seconds field other than a single value (e.g. "* * * * * *"),
+            and intervals shorter than 10 seconds (default: False). Checked when a schedule
+            is created, updated or resumed.
     """
 
     # Defaults (can be overridden per-workflow)
@@ -206,6 +220,9 @@ class PyWorkflowConfig:
     # Hook token policy. Upgrade aid: accept secret-less tokens for hooks created
     # by earlier releases. Never applies to hooks created with a secret.
     allow_legacy_hook_tokens: bool = False
+
+    # Schedule policy: allow sub-minute cron seconds fields and intervals under 10s.
+    allow_schedule_seconds: bool = False
 
     # Tracing Configuration
     TRACING_CONFIG: dict | None = None
@@ -255,6 +272,7 @@ def _config_from_env_and_yaml() -> PyWorkflowConfig:
         celery_broker=celery_broker,
         data_retention_days=data_retention_days,
         allow_legacy_hook_tokens=_load_allow_legacy_hook_tokens(yaml_config, use_env=True),
+        allow_schedule_seconds=_load_allow_schedule_seconds(yaml_config, use_env=True),
     )
 
 
@@ -289,6 +307,8 @@ def configure(
         aws_region: AWS region
         allow_legacy_hook_tokens: Accept secret-less tokens for hooks created before
             hook tokens carried a secret (upgrade aid, default False)
+        allow_schedule_seconds: Accept schedules that fire more than once a minute
+            (cron seconds field, intervals under 10s; default False)
 
     Event Limit Settings (Advanced - modify with caution):
         event_soft_limit: Log warning when event count reaches this (default: 10000)
@@ -328,10 +348,9 @@ def configure(
             stacklevel=2,
         )
 
-    if "allow_legacy_hook_tokens" in kwargs:
-        kwargs["allow_legacy_hook_tokens"] = _parse_bool(
-            kwargs["allow_legacy_hook_tokens"], "allow_legacy_hook_tokens"
-        )
+    for bool_key in ("allow_legacy_hook_tokens", "allow_schedule_seconds"):
+        if bool_key in kwargs:
+            kwargs[bool_key] = _parse_bool(kwargs[bool_key], bool_key)
 
     for key, value in kwargs.items():
         if hasattr(_config, key):
@@ -420,6 +439,7 @@ def configure_from_yaml(path: str | Path, discover: bool = True) -> None:
         celery_broker=celery_broker,
         data_retention_days=data_retention_days,
         allow_legacy_hook_tokens=_load_allow_legacy_hook_tokens(yaml_config, use_env=False),
+        allow_schedule_seconds=_load_allow_schedule_seconds(yaml_config, use_env=False),
     )
     _config_loaded_from_yaml = True
 

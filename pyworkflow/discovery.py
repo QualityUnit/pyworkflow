@@ -7,6 +7,7 @@ Python modules containing @workflow decorated functions.
 
 import importlib
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,46 +21,119 @@ class DiscoveryError(Exception):
     pass
 
 
+#: Files or directories that mark the root of a project.
+PROJECT_MARKERS = ("pyproject.toml", "setup.py", ".git")
+
+
+def _has_project_marker(path: Path) -> bool:
+    return any((path / marker).exists() for marker in PROJECT_MARKERS)
+
+
+def is_trusted_path(path: Path) -> bool:
+    """
+    Return True if ``path`` may be trusted to hold the user's project files.
+
+    A path is trusted when it is owned by the current user or by root and is not
+    writable by other users. Such a path cannot have been planted by another
+    local user. Group write access is allowed: many systems give each user a
+    private group and a umask of 002. Always True where ownership is not
+    available (Windows).
+    """
+    if not hasattr(os, "getuid"):
+        return True
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if st.st_uid not in (os.getuid(), 0):
+        return False
+    return not st.st_mode & stat.S_IWOTH
+
+
+def _home_dir() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def project_search_dirs(start: Path | None = None) -> list[Path]:
+    """
+    Return the directories to search for project configuration, nearest first.
+
+    The search starts in ``start`` (default: the current directory) and goes up
+    to the nearest project root, a directory that holds ``pyproject.toml``,
+    ``setup.py`` or ``.git``. It never leaves the user's home directory when it
+    starts inside it, and stops at a directory that another user owns or can
+    write to (see :func:`is_trusted_path`). If no project root is found within
+    those limits, only ``start`` is searched.
+
+    Searching every ancestor up to ``/`` would pick up files that another user
+    planted in a shared parent directory such as ``/tmp``.
+
+    Returns:
+        ``[start]``, or ``start`` followed by its ancestors up to and including
+        the project root.
+    """
+    start = Path.cwd() if start is None else Path(start).resolve()
+    dirs = [start]
+    if _has_project_marker(start):
+        return dirs
+
+    home = _home_dir()
+    inside_home = home is not None and start.is_relative_to(home)
+    for parent in start.parents:
+        if inside_home and home is not None and not parent.is_relative_to(home):
+            break
+        if not is_trusted_path(parent):
+            break
+        dirs.append(parent)
+        if _has_project_marker(parent):
+            return dirs
+    return [start]
+
+
 def _find_project_root() -> Path | None:
     """
     Find the project root by looking for common project markers.
 
-    Searches upward from the current directory for:
+    Searches the current directory and, within the limits described in
+    :func:`project_search_dirs`, its ancestors for:
     - pyproject.toml
     - setup.py
-    - .git directory
+    - .git
 
     Returns:
         Path to project root if found, None otherwise
     """
-    current = Path.cwd()
-
-    for path in [current, *list(current.parents)]:
-        if (path / "pyproject.toml").exists():
+    for path in project_search_dirs():
+        if _has_project_marker(path):
             return path
-        if (path / "setup.py").exists():
-            return path
-        if (path / ".git").exists():
-            return path
-
     return None
 
 
+def _append_to_path(directory: str, description: str) -> None:
+    """Add ``directory`` to the end of sys.path if it is not already there."""
+    if directory not in sys.path:
+        # Appended, not inserted at the front: a directory above the current
+        # one must not shadow the standard library or installed packages.
+        sys.path.append(directory)
+        logger.debug(f"Added {description} to path: {directory}")
+
+
 def _ensure_project_in_path() -> None:
-    """Add the project root and current directory to sys.path if not already present."""
-    # Add current directory first
+    """Add the current directory and the project root to sys.path if not already present."""
+    # The current directory goes first, as with `python -m`, so that the
+    # project's own modules are found.
     cwd = str(Path.cwd())
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
         logger.debug(f"Added current directory to path: {cwd}")
 
-    # Add project root
+    # A project root above the current directory is only appended.
     project_root = _find_project_root()
     if project_root:
-        root_str = str(project_root)
-        if root_str not in sys.path:
-            sys.path.insert(0, root_str)
-            logger.debug(f"Added project root to path: {root_str}")
+        _append_to_path(str(project_root), "project root")
 
 
 def _import_module(module_path: str) -> bool:
@@ -157,11 +231,7 @@ def discover_workflows(
     # If config_path provided, add its directory to sys.path
     # This allows importing modules relative to the config file location
     if config_path:
-        config_dir = Path(config_path).parent.resolve()
-        config_dir_str = str(config_dir)
-        if config_dir_str not in sys.path:
-            sys.path.insert(0, config_dir_str)
-            logger.debug(f"Added config directory to path: {config_dir_str}")
+        _append_to_path(str(Path(config_path).parent.resolve()), "config directory")
 
     # Priority 1: Explicit module path
     if module_path:

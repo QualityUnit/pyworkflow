@@ -17,6 +17,7 @@ from pyworkflow.cli.output.formatters import (
     print_success,
     print_warning,
 )
+from pyworkflow.cli.output.sanitize import sanitize_line
 from pyworkflow.cli.utils.async_helpers import async_command
 from pyworkflow.cli.utils.storage import create_storage
 
@@ -356,7 +357,7 @@ async def run_logs(
         else:  # table (displays as list with full data)
             from pyworkflow.cli.output.styles import DIM, RESET, Colors
 
-            print(f"\n{Colors.PRIMARY}{Colors.bold(f'Event Log: {run_id}')}{RESET}")
+            print(f"\n{Colors.PRIMARY}{Colors.bold(f'Event Log: {sanitize_line(run_id)}')}{RESET}")
             print(f"{DIM}{'─' * 60}{RESET}")
             print(f"Total events: {len(events)}\n")
 
@@ -750,8 +751,8 @@ async def run_chain(
                 marker = " <--" if run.run_id == run_id else ""
 
                 print(f"{Colors.bold(position)}{marker}")
-                print(f"   Run ID: {run.run_id}")
-                print(f"   Workflow: {run.workflow_name}")
+                print(f"   Run ID: {sanitize_line(run.run_id)}")
+                print(f"   Workflow: {sanitize_line(run.workflow_name)}")
                 print(f"   Status: {status_color}{run.status.value}{RESET}")
                 print(f"   Duration: {_calc_duration(run)}")
 

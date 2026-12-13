@@ -222,13 +222,16 @@ def test_stack_secrets_include_dashboard_api_token(storage):
 
 
 def test_generated_values_cannot_inject_compose_keys():
-    """A crafted storage path stays a single volume string (see also #836)."""
+    """A crafted storage path is refused, a merely unusual one stays one volume string (#836)."""
     hostile = "./data\n      - /:/host\n    privileged: true"
-    doc = _load(docker_manager.generate_docker_compose_content("file", hostile))
+    with pytest.raises(ValueError, match="control characters"):
+        docker_manager.generate_docker_compose_content("file", hostile)
+
+    doc = _load(docker_manager.generate_docker_compose_content("file", "./my data: #1 - x"))
     backend = doc["services"]["dashboard-backend"]
     assert "privileged" not in backend
     assert len(backend["volumes"]) == 2
-    assert "/:/host" not in backend["volumes"]
+    assert "./my data: #1 - x:/app/project/pyworkflow_data" in backend["volumes"]
 
 
 @requires_docker_compose

@@ -180,22 +180,55 @@ def write_yaml_config(
         >>> print(f"Config written to {config_path}")
     """
     path = Path.cwd() / "pyworkflow.config.yaml" if path is None else Path(path)
+    _refuse_symlink(path)
 
     # The config can hold broker and database credentials, so both the file
     # and its backup are written with mode 0600.
     if backup and path.exists():
         backup_path = path.with_suffix(".yaml.backup")
-        _write_private(backup_path, path.read_text())
+        write_private_file(backup_path, path.read_text())
 
-    _write_private(path, config_content)
+    write_private_file(path, config_content)
 
     return path
 
 
-def _write_private(path: Path, content: str) -> None:
-    """Write ``content`` to ``path`` and restrict it to the owner (mode 0600)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+def _refuse_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write through a symbolic link: {path}")
+
+
+def _open_nofollow(path: Path, mode: int) -> int:
+    """Open ``path`` for writing (create or truncate), refusing a symbolic link."""
+    _refuse_symlink(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, flags, mode)
+    except OSError as e:
+        # ELOOP: the path became a symlink after the check above.
+        if path.is_symlink():
+            raise ValueError(f"Refusing to write through a symbolic link: {path}") from e
+        raise
+
+
+def write_file_nofollow(path: Path, content: str, mode: int = 0o644) -> None:
+    """
+    Create or truncate ``path`` and write ``content``, never through a symlink.
+
+    A symbolic link at ``path`` is refused, so a planted link cannot redirect
+    the write to another file. ``mode`` applies to a new file (minus umask).
+
+    Raises:
+        ValueError: If ``path`` is a symbolic link.
+    """
+    with os.fdopen(_open_nofollow(path, mode), "w") as f:
+        f.write(content)
+
+
+def write_private_file(path: Path, content: str) -> None:
+    """Like :func:`write_file_nofollow`, and restrict the file to its owner (mode 0600)."""
+    with os.fdopen(_open_nofollow(path, 0o600), "w") as f:
+        # An existing file keeps its mode on open(): tighten it before writing.
         if hasattr(os, "fchmod"):
             os.fchmod(f.fileno(), 0o600)
         f.write(content)
@@ -249,7 +282,11 @@ def load_yaml_config(path: Path | None = None) -> dict[str, Any]:
 
 def find_yaml_config(start_path: Path | None = None) -> Path | None:
     """
-    Find pyworkflow.config.yaml in current directory or parents.
+    Find pyworkflow.config.yaml in the current directory or the project root.
+
+    The search goes up to the nearest project root, within the limits of
+    :func:`pyworkflow.discovery.project_search_dirs`. A file above the start
+    directory is skipped if another user owns it or can write it.
 
     Args:
         start_path: Starting directory (default: current working directory)
@@ -262,12 +299,13 @@ def find_yaml_config(start_path: Path | None = None) -> Path | None:
         >>> if config_path:
         ...     print(f"Found config at {config_path}")
     """
-    start_path = Path.cwd() if start_path is None else Path(start_path)
+    from pyworkflow.discovery import is_trusted_path, project_search_dirs
 
-    # Search current directory and parents
-    for directory in [start_path] + list(start_path.parents):
+    start_path = Path.cwd() if start_path is None else Path(start_path).resolve()
+
+    for directory in project_search_dirs(start_path):
         config_path = directory / "pyworkflow.config.yaml"
-        if config_path.exists():
+        if config_path.is_file() and (directory == start_path or is_trusted_path(config_path)):
             return config_path
 
     return None

@@ -16,6 +16,7 @@ from pyworkflow.cli.output.formatters import (
     print_info,
     print_success,
 )
+from pyworkflow.cli.output.sanitize import sanitize_line
 from pyworkflow.cli.output.styles import (
     DIM,
     PYWORKFLOW_STYLE,
@@ -59,7 +60,7 @@ def _build_hook_choices(hooks_list: list[Any]) -> list[dict[str, str]]:
         display = f"{name} - {hook.run_id}"
         if hook.expires_at:
             display += f" (expires: {hook.expires_at.strftime('%Y-%m-%d %H:%M')})"
-        choices.append({"name": display, "value": _hook_ref(hook)})
+        choices.append({"name": sanitize_line(display), "value": _hook_ref(hook)})
     return choices
 
 
@@ -145,12 +146,12 @@ async def _prompt_for_payload_async(hook: Any) -> dict[str, Any]:
             if field_type == "boolean":
                 default_val = default if default is not None else False
                 value = await inquirer.confirm(  # type: ignore[func-returns-value]
-                    message=field_name,
+                    message=sanitize_line(field_name),
                     default=default_val,
                     style=PYWORKFLOW_STYLE,
                     qmark="?",
                     amark=SYMBOLS["success"],
-                    instruction=instruction,
+                    instruction=sanitize_line(instruction),
                 ).execute_async()
                 payload[field_name] = value
 
@@ -158,12 +159,12 @@ async def _prompt_for_payload_async(hook: Any) -> dict[str, Any]:
             elif field_type == "integer":
                 default_val = default if default is not None else None
                 value = await inquirer.number(  # type: ignore[func-returns-value]
-                    message=field_name,
+                    message=sanitize_line(field_name),
                     default=default_val,
                     style=PYWORKFLOW_STYLE,
                     qmark="?",
                     amark=SYMBOLS["success"],
-                    instruction=instruction,
+                    instruction=sanitize_line(instruction),
                     float_allowed=False,
                 ).execute_async()
                 if value is not None:
@@ -175,12 +176,12 @@ async def _prompt_for_payload_async(hook: Any) -> dict[str, Any]:
             elif field_type == "number":
                 default_val = default if default is not None else None
                 value = await inquirer.number(  # type: ignore[func-returns-value]
-                    message=field_name,
+                    message=sanitize_line(field_name),
                     default=default_val,
                     style=PYWORKFLOW_STYLE,
                     qmark="?",
                     amark=SYMBOLS["success"],
-                    instruction=instruction,
+                    instruction=sanitize_line(instruction),
                     float_allowed=True,
                 ).execute_async()
                 if value is not None:
@@ -196,12 +197,12 @@ async def _prompt_for_payload_async(hook: Any) -> dict[str, Any]:
                     default_str = ""
 
                 value_str = await inquirer.text(  # type: ignore[func-returns-value]
-                    message=field_name,
+                    message=sanitize_line(field_name),
                     default=default_str,
                     style=PYWORKFLOW_STYLE,
                     qmark="?",
                     amark=SYMBOLS["success"],
-                    instruction=instruction,
+                    instruction=sanitize_line(instruction),
                     mandatory=is_required,
                 ).execute_async()
 
@@ -490,7 +491,9 @@ async def hooks_by_run_cmd(ctx: click.Context, run_id: str) -> None:
             format_json(data)
 
         else:  # table or plain
-            print(f"\n{Colors.PRIMARY}{Colors.bold(f'Hooks for Run: {run_id}')}{RESET}")
+            print(
+                f"\n{Colors.PRIMARY}{Colors.bold(f'Hooks for Run: {sanitize_line(run_id)}')}{RESET}"
+            )
             print(f"{DIM}{'─' * 60}{RESET}")
             print(f"Total hooks: {len(hooks_list)}\n")
 
@@ -503,8 +506,8 @@ async def hooks_by_run_cmd(ctx: click.Context, run_id: str) -> None:
                     "disposed": Colors.GRAY,
                 }.get(hook.status.value, "")
 
-                print(f"{Colors.bold(f'{i}. {hook.name or hook.hook_id}')}")
-                print(f"   Hook: {_hook_ref(hook)}")
+                print(f"{Colors.bold(f'{i}. {sanitize_line(hook.name or hook.hook_id)}')}")
+                print(f"   Hook: {sanitize_line(_hook_ref(hook))}")
                 print(f"   Status: {status_color}{hook.status.value}{RESET}")
                 print(
                     f"   Created: {hook.created_at.strftime('%Y-%m-%d %H:%M:%S') if hook.created_at else '-'}"
@@ -520,9 +523,9 @@ async def hooks_by_run_cmd(ctx: click.Context, run_id: str) -> None:
                 if hook.payload:
                     try:
                         payload = json.loads(hook.payload)
-                        print(f"   Payload: {json.dumps(payload)}")
+                        print(f"   Payload: {sanitize_line(json.dumps(payload))}")
                     except json.JSONDecodeError:
-                        print(f"   Payload: {hook.payload}")
+                        print(f"   Payload: {sanitize_line(hook.payload)}")
 
                 # Show schema fields if available
                 if hook.payload_schema:
@@ -531,7 +534,7 @@ async def hooks_by_run_cmd(ctx: click.Context, run_id: str) -> None:
                         fields = list(schema.get("properties", {}).keys())
                         required = schema.get("required", [])
                         fields_str = ", ".join(f"{f}*" if f in required else f for f in fields)
-                        print(f"   Schema: {fields_str}")
+                        print(f"   Schema: {sanitize_line(fields_str)}")
                     except json.JSONDecodeError:
                         pass
 

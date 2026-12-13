@@ -6,6 +6,7 @@ and events. Integrates with loguru for powerful logging capabilities.
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
 from types import FrameType
@@ -44,6 +45,7 @@ def configure_logging(
     log_file: str | None = None,
     json_logs: bool = False,
     show_context: bool = True,
+    diagnose: bool | None = None,
 ) -> None:
     """
     Configure PyWorkflow logging with loguru.
@@ -56,6 +58,11 @@ def configure_logging(
         log_file: Optional file path for log output
         json_logs: If True, output logs in JSON format (useful for production)
         show_context: If True, include workflow context in log messages
+        diagnose: If True, loguru annotates exception tracebacks with the values
+            of local variables. Off by default because those values can include
+            secrets (database passwords, tokens) and tenant data. When None, the
+            ``PYWORKFLOW_LOG_DIAGNOSE`` environment variable (``1``/``true``/``yes``)
+            decides. Enable it only for local debugging.
 
     Examples:
         # Basic configuration (console output only)
@@ -74,6 +81,9 @@ def configure_logging(
         # Minimal logs without context
         configure_logging(level="WARNING", show_context=False)
     """
+    if diagnose is None:
+        diagnose = _env_flag("PYWORKFLOW_LOG_DIAGNOSE")
+
     # Remove default logger
     logger.remove()
 
@@ -139,6 +149,7 @@ def configure_logging(
         serialize=json_logs,
         filter=format_with_context,  # type: ignore[arg-type]
         enqueue=True,  # Process-safe logging for Celery workers
+        diagnose=diagnose,
     )
 
     # Add file handler if requested
@@ -156,6 +167,7 @@ def configure_logging(
                 retention="30 days",
                 compression="gz",
                 serialize=True,
+                diagnose=diagnose,
             )
         else:
             # Human-readable format for file
@@ -172,9 +184,15 @@ def configure_logging(
                 rotation="100 MB",
                 retention="30 days",
                 compression="gz",
+                diagnose=diagnose,
             )
 
-    logger.info(f"PyWorkflow logging configured at level {level}")
+    logger.info("PyWorkflow logging configured at level {}", level)
+
+
+def _env_flag(name: str) -> bool:
+    """Return True if environment variable ``name`` is set to a truthy value."""
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes")
 
 
 def _get_json_format() -> str:

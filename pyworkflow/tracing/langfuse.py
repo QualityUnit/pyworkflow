@@ -172,7 +172,7 @@ class LangfuseTracingProvider(BaseTracingProvider):
                     timeout=5,
                 )
         except Exception as e:
-            logger.error(f"TRACING API: failed: {e}", exc_info=True)
+            logger.bind(exc_info=True).error(f"TRACING API: failed: {e}")
 
     async def shutdown(self) -> None:
         if not self._langfuse:

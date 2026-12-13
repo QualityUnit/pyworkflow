@@ -42,7 +42,11 @@ class TestStepValidationError:
             assert "my_step" in str(error)
             assert "x" in str(error)
             assert "int" in str(error)
-            assert "not_an_int" in str(error)
+            assert "str" in str(error)
+            # The value itself is never echoed: the message is persisted in
+            # run.error and logged, and argument values may be secrets.
+            assert "not_an_int" not in str(error)
+            assert error.received_value == "not_an_int"
 
 
 class TestValidateStepParameters:

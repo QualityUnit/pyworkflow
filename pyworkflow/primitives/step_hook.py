@@ -293,10 +293,8 @@ async def step_hook(
         from pyworkflow.serialization.decoder import deserialize
 
         payload = deserialize(cast(str, hook_received.data.get("payload")))
-        logger.debug(
-            f"Step hook '{name}' already received, returning cached payload",
-            run_id=ctx.run_id,
-            hook_id=hook_id,
+        logger.bind(run_id=ctx.run_id, hook_id=hook_id).debug(
+            f"Step hook '{name}' already received, returning cached payload"
         )
         return payload
 
@@ -319,22 +317,16 @@ async def step_hook(
             except Exception:
                 # Best-effort: the HOOK_EXPIRED event is authoritative for replay;
                 # a failed status update must not fail the step.
-                logger.warning(
-                    f"Step hook '{name}' expired but status update failed",
-                    run_id=ctx.run_id,
-                    hook_id=hook_id,
+                logger.bind(run_id=ctx.run_id, hook_id=hook_id).warning(
+                    f"Step hook '{name}' expired but status update failed"
                 )
-            logger.info(
-                f"Step hook '{name}' expired, returning timeout sentinel",
-                run_id=ctx.run_id,
-                hook_id=hook_id,
+            logger.bind(run_id=ctx.run_id, hook_id=hook_id).info(
+                f"Step hook '{name}' expired, returning timeout sentinel"
             )
             return STEP_HOOK_TIMEOUT
 
-        logger.debug(
-            f"Step hook '{name}' already created, re-suspending",
-            run_id=ctx.run_id,
-            hook_id=hook_id,
+        logger.bind(run_id=ctx.run_id, hook_id=hook_id).debug(
+            f"Step hook '{name}' already created, re-suspending"
         )
         # Re-arm the deadline resume only for on_timeout="return" with a future
         # deadline: the runtime schedules a resume at resume_at, and scheduling
@@ -397,11 +389,8 @@ async def step_hook(
 
     await storage.create_hook(hook_record)
 
-    logger.info(
-        f"Step hook created: '{name}'",
-        run_id=ctx.run_id,
-        hook_id=hook_id,
-        step_run_id=step_run_id,
+    logger.bind(run_id=ctx.run_id, hook_id=hook_id, step_run_id=step_run_id).info(
+        f"Step hook created: '{name}'"
     )
 
     # Call on_created callback if provided

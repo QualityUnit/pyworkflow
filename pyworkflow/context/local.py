@@ -630,12 +630,13 @@ class LocalContext(WorkflowContext):
             )
 
             if should_warn:
-                logger.warning(
-                    f"Workflow approaching event limit: {event_count}/{config.event_hard_limit}",
+                logger.bind(
                     run_id=self._run_id,
                     event_count=event_count,
                     soft_limit=config.event_soft_limit,
                     hard_limit=config.event_hard_limit,
+                ).warning(
+                    f"Workflow approaching event limit: {event_count}/{config.event_hard_limit}"
                 )
                 self._last_warning_count = event_count
 
@@ -709,7 +710,7 @@ class LocalContext(WorkflowContext):
         # Record step start
         await self._record_step_start(step_id, step_name, args, kwargs)
 
-        logger.info(f"Running step: {step_name}", run_id=self._run_id, step_id=step_id)
+        logger.bind(run_id=self._run_id, step_id=step_id).info(f"Running step: {step_name}")
 
         try:
             # Execute the function
@@ -721,7 +722,7 @@ class LocalContext(WorkflowContext):
             # Cache result
             self._step_results[step_id] = result
 
-            logger.info(f"Step completed: {step_name}", run_id=self._run_id, step_id=step_id)
+            logger.bind(run_id=self._run_id, step_id=step_id).info(f"Step completed: {step_name}")
             return result
 
         except Exception as e:
@@ -842,10 +843,8 @@ class LocalContext(WorkflowContext):
         # Record sleep started and suspend
         await self._record_sleep_start(sleep_id, duration_seconds, resume_at)
 
-        logger.info(
-            f"Suspending workflow for {duration_seconds}s",
-            run_id=self._run_id,
-            sleep_id=sleep_id,
+        logger.bind(run_id=self._run_id, sleep_id=sleep_id).info(
+            f"Suspending workflow for {duration_seconds}s"
         )
 
         raise SuspensionSignal(
@@ -927,11 +926,7 @@ class LocalContext(WorkflowContext):
         # Record hook created and suspend
         await self._record_hook_created(hook_id, event_name, timeout)
 
-        logger.info(
-            f"Waiting for event: {event_name}",
-            run_id=self._run_id,
-            hook_id=hook_id,
-        )
+        logger.bind(run_id=self._run_id, hook_id=hook_id).info(f"Waiting for event: {event_name}")
 
         raise SuspensionSignal(
             reason=f"hook:{hook_id}",
@@ -1127,11 +1122,7 @@ class LocalContext(WorkflowContext):
 
             await invoke_on_created(on_created, actual_token, hook_id)
 
-        logger.info(
-            f"Waiting for hook: {name}",
-            run_id=self._run_id,
-            hook_id=hook_id,
-        )
+        logger.bind(run_id=self._run_id, hook_id=hook_id).info(f"Waiting for hook: {name}")
 
         raise SuspensionSignal(
             reason=f"hook:{hook_id}",
@@ -1211,9 +1202,8 @@ class LocalContext(WorkflowContext):
             except CancellationError:
                 raise
             except Exception as e:
-                logger.warning(
-                    f"Failed to check cancellation flag in storage: {e}",
-                    run_id=self._run_id,
+                logger.bind(run_id=self._run_id).warning(
+                    f"Failed to check cancellation flag in storage: {e}"
                 )
 
     @property

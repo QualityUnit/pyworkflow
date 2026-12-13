@@ -14,6 +14,19 @@ from pydantic import TypeAdapter, ValidationError
 from pyworkflow.core.exceptions import FatalError
 
 
+def describe_validation_error(error: ValidationError) -> str:
+    """Summarise a pydantic ``ValidationError`` without echoing the input.
+
+    ``str(ValidationError)`` includes the offending input values, which may be
+    secrets or tenant data. This keeps only each error's location and message.
+    """
+    details = "; ".join(
+        f"{'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['msg']}"
+        for err in error.errors(include_url=False, include_input=False, include_context=False)
+    )
+    return f"{error.error_count()} validation error(s): {details}"
+
+
 class StepValidationError(FatalError):
     """
     Raised when step parameter validation fails.
@@ -36,12 +49,14 @@ class StepValidationError(FatalError):
         self.received_value = received_value
         self.validation_error = validation_error
 
-        # Build clear error message
-        error_details = str(validation_error)
+        # Build clear error message. It ends up in run.error and in logs, so
+        # it names the received type but never echoes the value itself
+        # (str(validation_error) would include it too).
+        error_details = describe_validation_error(validation_error)
         message = (
             f"Step '{step_name}' parameter validation failed for '{param_name}': "
-            f"expected {expected_type}, got {type(received_value).__name__} "
-            f"with value {received_value!r}. Details: {error_details}"
+            f"expected {expected_type}, got {type(received_value).__name__}. "
+            f"Details: {error_details}"
         )
         super().__init__(message)
 

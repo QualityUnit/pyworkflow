@@ -60,17 +60,14 @@ async def sleep(
         # On step workers, use asyncio.sleep instead of durable suspension.
         # Steps are atomic units of work and cannot suspend/resume.
         if ctx.is_step_worker:
-            logger.debug(
-                f"Sleep {duration_seconds}s via asyncio.sleep (step worker)",
-                run_id=ctx.run_id,
+            logger.bind(run_id=ctx.run_id).debug(
+                f"Sleep {duration_seconds}s via asyncio.sleep (step worker)"
             )
             await asyncio.sleep(duration_seconds)
             return
 
-        logger.debug(
-            f"Sleep {duration_seconds}s via {ctx.__class__.__name__}",
-            run_id=ctx.run_id,
-            workflow_name=ctx.workflow_name,
+        logger.bind(run_id=ctx.run_id, workflow_name=ctx.workflow_name).debug(
+            f"Sleep {duration_seconds}s via {ctx.__class__.__name__}"
         )
 
         await ctx.sleep(duration_seconds)

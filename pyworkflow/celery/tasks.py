@@ -135,31 +135,23 @@ def execute_step_task(
 
     from pyworkflow.core.registry import _registry
 
-    logger.info(
-        f"Executing dispatched step: {step_name}",
-        run_id=run_id,
-        step_id=step_id,
-        attempt=self.request.retries + 1,
+    logger.bind(run_id=run_id, step_id=step_id, attempt=self.request.retries + 1).info(
+        f"Executing dispatched step: {step_name}"
     )
 
     # Check workflow status before executing - bail out if workflow is in terminal state
     storage = _get_storage_backend(storage_config)
     run = run_async(_get_workflow_run_safe(storage, run_id))
     if run is None:
-        logger.warning(
-            f"Workflow run not found, skipping step execution: {step_name}",
-            run_id=run_id,
-            step_id=step_id,
+        logger.bind(run_id=run_id, step_id=step_id).warning(
+            f"Workflow run not found, skipping step execution: {step_name}"
         )
         return None
 
     # Only proceed if workflow is in a state where step execution makes sense
     if run.status not in (RunStatus.RUNNING, RunStatus.SUSPENDED):
-        logger.warning(
-            f"Workflow in terminal state ({run.status.value}), skipping step execution: {step_name}",
-            run_id=run_id,
-            step_id=step_id,
-            workflow_status=run.status.value,
+        logger.bind(run_id=run_id, step_id=step_id, workflow_status=run.status.value).warning(
+            f"Workflow in terminal state ({run.status.value}), skipping step execution: {step_name}"
         )
         return None
 
@@ -223,11 +215,7 @@ def execute_step_task(
                 # Set readonly mode to prevent mutation in steps
                 readonly_token = _set_step_context_readonly(True)
         except Exception as e:
-            logger.warning(
-                f"Failed to load step context: {e}",
-                run_id=run_id,
-                step_id=step_id,
-            )
+            logger.bind(run_id=run_id, step_id=step_id).warning(f"Failed to load step context: {e}")
 
     # Set up a WorkflowContext so primitives (child_workflow, hook, sleep)
     # can access storage and workflow metadata when called from within steps.
@@ -259,10 +247,8 @@ def execute_step_task(
                 step_workflow_ctx._parent_run_id = wf_run.parent_run_id
             workflow_context_token = set_context(step_workflow_ctx)
         except Exception as e:
-            logger.warning(
-                f"Failed to set up workflow context for step: {e}",
-                run_id=run_id,
-                step_id=step_id,
+            logger.bind(run_id=run_id, step_id=step_id).warning(
+                f"Failed to set up workflow context for step: {e}"
             )
 
     # Set up step execution context for checkpoint/hook primitives
@@ -290,11 +276,7 @@ def execute_step_task(
         else:
             result = step_func(*args, **kwargs)
 
-        logger.info(
-            f"Step completed: {step_name}",
-            run_id=run_id,
-            step_id=step_id,
-        )
+        logger.bind(run_id=run_id, step_id=step_id).info(f"Step completed: {step_name}")
 
         # Record tracing span for this step on the worker
         if tracing and result is not None:
@@ -335,15 +317,13 @@ def execute_step_task(
 
     except MaxRetriesExceededError:
         # Celery hit its internal retry limit - treat as fatal
-        logger.error(
-            f"Step exceeded Celery retry limit: {step_name}",
-            run_id=run_id,
-            step_id=step_id,
+        logger.bind(run_id=run_id, step_id=step_id).error(
+            f"Step exceeded Celery retry limit: {step_name}"
         )
         raise
 
     except FatalError as e:
-        logger.error(f"Step failed (fatal): {step_name}", run_id=run_id, step_id=step_id)
+        logger.bind(run_id=run_id, step_id=step_id).error(f"Step failed (fatal): {step_name}")
         # Record failure and resume workflow (workflow will fail on replay)
         run_async(
             _record_step_failure_and_resume(
@@ -362,11 +342,8 @@ def execute_step_task(
         # Check if this is a step_hook suspension (supported)
         if e.reason and e.reason.startswith("step_hook:"):
             hook_id = e.data.get("hook_id")
-            logger.info(
-                f"Step suspended via step_hook: {step_name}",
-                run_id=run_id,
-                step_id=step_id,
-                hook_id=hook_id,
+            logger.bind(run_id=run_id, step_id=step_id, hook_id=hook_id).info(
+                f"Step suspended via step_hook: {step_name}"
             )
             # Record STEP_SUSPENDED event so the workflow knows this step
             # needs re-dispatch (clears in-progress state during replay)
@@ -395,11 +372,8 @@ def execute_step_task(
             return None
 
         # Other SuspensionSignals are not supported from steps
-        logger.error(
-            f"Step raised SuspensionSignal (unsupported from steps): {step_name}",
-            run_id=run_id,
-            step_id=step_id,
-            reason=e.reason,
+        logger.bind(run_id=run_id, step_id=step_id, reason=e.reason).error(
+            f"Step raised SuspensionSignal (unsupported from steps): {step_name}"
         )
         run_async(
             _record_step_failure_and_resume(
@@ -428,22 +402,19 @@ def execute_step_task(
                 if e.retry_after
                 else _calculate_exponential_backoff(self.request.retries)
             )
-            logger.warning(
-                f"Step failed (retriable): {step_name}, retrying in {countdown:.1f}s...",
+            logger.bind(
                 run_id=run_id,
                 step_id=step_id,
                 countdown=countdown,
                 attempt=self.request.retries + 1,
                 max_retries=max_retries,
-            )
+            ).warning(f"Step failed (retriable): {step_name}, retrying in {countdown:.1f}s...")
             # Let Celery handle the retry - don't resume workflow yet
             raise self.retry(countdown=countdown, exc=e)
         else:
             # Max retries exhausted - record failure and resume workflow
-            logger.error(
-                f"Step failed after {max_retries + 1} attempts: {step_name}",
-                run_id=run_id,
-                step_id=step_id,
+            logger.bind(run_id=run_id, step_id=step_id).error(
+                f"Step failed after {max_retries + 1} attempts: {step_name}"
             )
             run_async(
                 _record_step_failure_and_resume(
@@ -467,24 +438,19 @@ def execute_step_task(
             # the message when kwargs are present, and any `{` from the
             # exception (e.g. a JSON body) is parsed as a format spec and
             # raises KeyError, which would skip the retry below.
-            logger.warning(
-                f"Step failed (unexpected): {step_name}, retrying in {countdown:.1f}s...",
+            logger.bind(
                 run_id=run_id,
                 step_id=step_id,
                 error=str(e),
                 countdown=countdown,
                 attempt=self.request.retries + 1,
-            )
+            ).warning(f"Step failed (unexpected): {step_name}, retrying in {countdown:.1f}s...")
             # Treat unexpected errors as retriable with exponential backoff
             raise self.retry(exc=e, countdown=countdown)
         else:
             # Max retries exhausted
-            logger.error(
-                f"Step failed after {max_retries + 1} attempts: {step_name}",
-                run_id=run_id,
-                step_id=step_id,
-                error=str(e),
-                exc_info=True,
+            logger.bind(run_id=run_id, step_id=step_id, error=str(e), exc_info=True).error(
+                f"Step failed after {max_retries + 1} attempts: {step_name}"
             )
             run_async(
                 _record_step_failure_and_resume(
@@ -939,12 +905,9 @@ def start_workflow_task(
 
     _configure_worker_logging()
 
-    logger.info(
-        f"START_WORKFLOW_TASK ENTRY: {workflow_name}",
-        run_id=run_id,
-        idempotency_key=idempotency_key,
-        celery_task_id=self.request.id,
-    )
+    logger.bind(
+        run_id=run_id, idempotency_key=idempotency_key, celery_task_id=self.request.id
+    ).info(f"START_WORKFLOW_TASK ENTRY: {workflow_name}")
 
     # Get workflow metadata
     workflow_meta = get_workflow(workflow_name)
@@ -973,7 +936,7 @@ def start_workflow_task(
         )
     )
 
-    logger.info(f"Workflow execution initiated: {workflow_name}", run_id=result_run_id)
+    logger.bind(run_id=result_run_id).info(f"Workflow execution initiated: {workflow_name}")
     return result_run_id
 
 
@@ -1017,10 +980,8 @@ def start_child_workflow_task(
 
     _configure_worker_logging()
 
-    logger.info(
-        f"Starting child workflow on worker: {workflow_name}",
-        child_run_id=child_run_id,
-        parent_run_id=parent_run_id,
+    logger.bind(child_run_id=child_run_id, parent_run_id=parent_run_id).info(
+        f"Starting child workflow on worker: {workflow_name}"
     )
 
     # Get workflow metadata
@@ -1051,9 +1012,8 @@ def start_child_workflow_task(
         )
     )
 
-    logger.info(
-        f"Child workflow execution completed: {workflow_name}",
-        child_run_id=child_run_id,
+    logger.bind(child_run_id=child_run_id).info(
+        f"Child workflow execution completed: {workflow_name}"
     )
     return child_run_id
 
@@ -1130,10 +1090,8 @@ async def _execute_child_workflow_on_worker(
         )
         await storage.record_event(completion_event)
 
-        logger.info(
-            f"Child workflow completed: {workflow_name}",
-            parent_run_id=parent_run_id,
-            child_run_id=child_run_id,
+        logger.bind(parent_run_id=parent_run_id, child_run_id=child_run_id).info(
+            f"Child workflow completed: {workflow_name}"
         )
 
         # If parent is waiting, trigger resumption
@@ -1166,10 +1124,8 @@ async def _execute_child_workflow_on_worker(
         # Record STEP_SUSPENDED for an inline (force_local) step_hook suspension.
         await record_step_suspended_if_needed(storage, child_run_id, e)
 
-        logger.debug(
-            f"Child workflow suspended: {workflow_name}",
-            parent_run_id=parent_run_id,
-            child_run_id=child_run_id,
+        logger.bind(parent_run_id=parent_run_id, child_run_id=child_run_id).debug(
+            f"Child workflow suspended: {workflow_name}"
         )
 
         # For step dispatch suspensions, check if step already completed/failed
@@ -1220,12 +1176,9 @@ async def _execute_child_workflow_on_worker(
             parent_run_id=parent_run_id,
         )
 
-        logger.info(
-            f"Child workflow continued as new: {workflow_name}",
-            old_run_id=child_run_id,
-            new_run_id=new_run_id,
-            parent_run_id=parent_run_id,
-        )
+        logger.bind(
+            old_run_id=child_run_id, new_run_id=new_run_id, parent_run_id=parent_run_id
+        ).info(f"Child workflow continued as new: {workflow_name}")
 
     except Exception as e:
         # Child workflow failed
@@ -1244,11 +1197,8 @@ async def _execute_child_workflow_on_worker(
         )
         await storage.record_event(failure_event)
 
-        logger.error(
-            f"Child workflow failed: {workflow_name}",
-            parent_run_id=parent_run_id,
-            child_run_id=child_run_id,
-            error=error_msg,
+        logger.bind(parent_run_id=parent_run_id, child_run_id=child_run_id, error=error_msg).error(
+            f"Child workflow failed: {workflow_name}"
         )
 
         # If parent is waiting, trigger resumption (will raise error on replay)
@@ -1285,9 +1235,8 @@ async def _claim_child_run(
     if run.status in (RunStatus.RUNNING, RunStatus.INTERRUPTED):
         # A previous delivery was interrupted (worker lost or handed off on
         # shutdown). Replay from the event log so completed steps aren't re-run.
-        logger.info(
-            f"Child workflow redelivered with status {run.status.value}, recovering",
-            child_run_id=child_run_id,
+        logger.bind(child_run_id=child_run_id).info(
+            f"Child workflow redelivered with status {run.status.value}, recovering"
         )
         if not await _handle_workflow_recovery(run=run, storage=storage):
             await _notify_parent_of_failed_recovery(child_run_id, storage, storage_config)
@@ -1309,16 +1258,14 @@ async def _claim_child_run(
                 result=await _child_result_for_parent(run, storage),
                 error=run.error,
             )
-        logger.info(
-            f"Child workflow already {run.status.value}, skipping duplicate delivery",
-            child_run_id=child_run_id,
+        logger.bind(child_run_id=child_run_id).info(
+            f"Child workflow already {run.status.value}, skipping duplicate delivery"
         )
         return None
 
     # SUSPENDED: the resume path owns it from here.
-    logger.info(
-        f"Child workflow already {run.status.value}, skipping duplicate delivery",
-        child_run_id=child_run_id,
+    logger.bind(child_run_id=child_run_id).info(
+        f"Child workflow already {run.status.value}, skipping duplicate delivery"
     )
     return None
 
@@ -1499,11 +1446,8 @@ async def _notify_parent_of_child_completion(
 
     await storage.record_event(event)
 
-    logger.info(
-        f"Notified parent of child workflow {status.value}",
-        parent_run_id=parent_run_id,
-        child_run_id=child_run_id,
-        child_id=child_id,
+    logger.bind(parent_run_id=parent_run_id, child_run_id=child_run_id, child_id=child_id).info(
+        f"Notified parent of child workflow {status.value}"
     )
 
     # Trigger parent resumption if waiting
@@ -1617,12 +1561,9 @@ async def _recover_workflow_on_worker(
     run_id = run.run_id
     workflow_name = run.workflow_name
 
-    logger.info(
-        f"Recovering workflow execution: {workflow_name}",
-        run_id=run_id,
-        workflow_name=workflow_name,
-        recovery_attempt=run.recovery_attempts,
-    )
+    logger.bind(
+        run_id=run_id, workflow_name=workflow_name, recovery_attempt=run.recovery_attempts
+    ).info(f"Recovering workflow execution: {workflow_name}")
 
     # Atomically claim the run for recovery.
     # The run may be in INTERRUPTED or RUNNING state after a worker crash.
@@ -1678,12 +1619,9 @@ async def _recover_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.COMPLETED, storage)
 
-        logger.info(
-            f"Workflow recovered and completed: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            recovery_attempt=run.recovery_attempts,
-        )
+        logger.bind(
+            run_id=run_id, workflow_name=workflow_name, recovery_attempt=run.recovery_attempts
+        ).info(f"Workflow recovered and completed: {workflow_name}")
 
         return run_id
 
@@ -1712,11 +1650,8 @@ async def _recover_workflow_on_worker(
         # Record STEP_SUSPENDED for an inline (force_local) step_hook suspension.
         await record_step_suspended_if_needed(storage, run_id, e)
 
-        logger.info(
-            f"Recovered workflow suspended: {e.reason}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+            f"Recovered workflow suspended: {e.reason}"
         )
 
         # For step dispatch suspensions, check if step already completed/failed
@@ -1770,10 +1705,8 @@ async def _recover_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.CONTINUED_AS_NEW, storage)
 
-        logger.info(
-            f"Recovered workflow continued as new: {workflow_name}",
-            old_run_id=run_id,
-            new_run_id=new_run_id,
+        logger.bind(old_run_id=run_id, new_run_id=new_run_id).info(
+            f"Recovered workflow continued as new: {workflow_name}"
         )
 
         return run_id
@@ -1788,12 +1721,8 @@ async def _recover_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.FAILED, storage)
 
-        logger.error(
-            f"Workflow failed during recovery: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            error=str(e),
-            exc_info=True,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, error=str(e), exc_info=True).error(
+            f"Workflow failed during recovery: {workflow_name}"
         )
 
         raise
@@ -1835,9 +1764,8 @@ async def _start_workflow_on_worker(
     config = get_config()
 
     run = await storage.get_run(run_id) if run_id else None
-    logger.debug(
-        f"_START_WORKFLOW_ON_WORKER ENTRY: {workflow_name} with run_id={run_id} and status={run.status.value if run else 'N/A'}",
-        run_id=run_id,
+    logger.bind(run_id=run_id).debug(
+        f"_START_WORKFLOW_ON_WORKER ENTRY: {workflow_name} with run_id={run_id} and status={run.status.value if run else 'N/A'}"
     )
 
     # Check idempotency key
@@ -1857,10 +1785,9 @@ async def _start_workflow_on_worker(
 
                 run_age = datetime.now(UTC) - existing_run.created_at
                 if run_age < timedelta(seconds=30):
-                    logger.info(
+                    logger.bind(run_id=existing_run.run_id).info(
                         f"Run with idempotency key '{idempotency_key}' already exists and was created recently. "
-                        "Likely duplicate task execution, skipping.",
-                        run_id=existing_run.run_id,
+                        "Likely duplicate task execution, skipping."
                     )
                     return existing_run.run_id
 
@@ -1899,10 +1826,8 @@ async def _start_workflow_on_worker(
                     return existing_run.run_id
             else:
                 # Workflow already completed/failed/etc
-                logger.info(
-                    f"Workflow with idempotency key '{idempotency_key}' already exists",
-                    run_id=existing_run.run_id,
-                    status=existing_run.status.value,
+                logger.bind(run_id=existing_run.run_id, status=existing_run.status.value).info(
+                    f"Workflow with idempotency key '{idempotency_key}' already exists"
                 )
                 return existing_run.run_id
 
@@ -1920,10 +1845,8 @@ async def _start_workflow_on_worker(
     # Check if run already exists
     existing_run = await storage.get_run(run_id)
     if existing_run:
-        logger.info(
-            f"RUN_ID CHECK: Found existing run with status {existing_run.status.value}",
-            run_id=run_id,
-            status=existing_run.status.value,
+        logger.bind(run_id=run_id, status=existing_run.status.value).info(
+            f"RUN_ID CHECK: Found existing run with status {existing_run.status.value}"
         )
 
         if existing_run.status == RunStatus.RUNNING:
@@ -1960,10 +1883,8 @@ async def _start_workflow_on_worker(
             RunStatus.CANCELLED,
         ):
             # Terminal status - workflow already finished
-            logger.info(
-                f"TERMINAL STATUS: Workflow already {existing_run.status.value}, returning existing run",
-                run_id=run_id,
-                status=existing_run.status.value,
+            logger.bind(run_id=run_id, status=existing_run.status.value).info(
+                f"TERMINAL STATUS: Workflow already {existing_run.status.value}, returning existing run"
             )
             return existing_run.run_id
 
@@ -1985,10 +1906,8 @@ async def _start_workflow_on_worker(
                 return existing_run.run_id
 
     # Only reach here if no existing run found
-    logger.info(
-        f"FRESH START: Creating new workflow run: {workflow_name}",
-        run_id=run_id,
-        workflow_name=workflow_name,
+    logger.bind(run_id=run_id, workflow_name=workflow_name).info(
+        f"FRESH START: Creating new workflow run: {workflow_name}"
     )
 
     # Determine recovery settings
@@ -2065,10 +1984,8 @@ async def _start_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.COMPLETED, storage)
 
-        logger.info(
-            f"Workflow completed successfully on worker: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
+        logger.bind(run_id=run_id, workflow_name=workflow_name).info(
+            f"Workflow completed successfully on worker: {workflow_name}"
         )
 
         return run_id
@@ -2087,11 +2004,8 @@ async def _start_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.CANCELLED, storage)
 
-        logger.info(
-            f"Workflow cancelled on worker: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+            f"Workflow cancelled on worker: {workflow_name}"
         )
 
         return run_id
@@ -2122,11 +2036,8 @@ async def _start_workflow_on_worker(
         # Record STEP_SUSPENDED for an inline (force_local) step_hook suspension.
         await record_step_suspended_if_needed(storage, run_id, e)
 
-        logger.info(
-            f"Workflow suspended on worker: {e.reason}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+            f"Workflow suspended on worker: {e.reason}"
         )
 
         # For step dispatch suspensions, check if step already completed/failed (race condition)
@@ -2204,10 +2115,8 @@ async def _start_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.CONTINUED_AS_NEW, storage)
 
-        logger.info(
-            f"Workflow continued as new on worker: {workflow_name}",
-            old_run_id=run_id,
-            new_run_id=new_run_id,
+        logger.bind(old_run_id=run_id, new_run_id=new_run_id).info(
+            f"Workflow continued as new on worker: {workflow_name}"
         )
 
         return run_id
@@ -2222,12 +2131,8 @@ async def _start_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.FAILED, storage)
 
-        logger.error(
-            f"Workflow failed on worker: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            error=str(e),
-            exc_info=True,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, error=str(e), exc_info=True).error(
+            f"Workflow failed on worker: {workflow_name}"
         )
 
         raise
@@ -2268,12 +2173,9 @@ def resume_workflow_task(
 
     _configure_worker_logging()
 
-    logger.info(
-        f"RESUME_WORKFLOW_TASK ENTRY: {run_id}",
-        run_id=run_id,
-        celery_task_id=self.request.id,
-        triggered_by_hook_id=triggered_by_hook_id,
-    )
+    logger.bind(
+        run_id=run_id, celery_task_id=self.request.id, triggered_by_hook_id=triggered_by_hook_id
+    ).info(f"RESUME_WORKFLOW_TASK ENTRY: {run_id}")
 
     # Get storage backend
     storage = _get_storage_backend(storage_config)
@@ -2433,10 +2335,8 @@ async def _execute_scheduled_workflow(
         )
         await storage.record_event(trigger_event)
 
-        logger.info(
-            f"Started scheduled workflow: {schedule.workflow_name}",
-            schedule_id=schedule_id,
-            run_id=run_id,
+        logger.bind(schedule_id=schedule_id, run_id=run_id).info(
+            f"Started scheduled workflow: {schedule.workflow_name}"
         )
 
         return run_id
@@ -2495,7 +2395,7 @@ async def _complete_pending_sleeps(
         )
         await storage.record_event(complete_event)
         updated_events.append(complete_event)
-        logger.debug(f"Recorded SLEEP_COMPLETED for {sleep_id}", run_id=run_id)
+        logger.bind(run_id=run_id).debug(f"Recorded SLEEP_COMPLETED for {sleep_id}")
 
     return updated_events
 
@@ -2531,9 +2431,8 @@ def _is_hook_still_relevant(hook_id: str, events: list[Any]) -> bool:
 
     if hook_received_sequence is None:
         # Hook was never received - shouldn't happen, but allow resume
-        logger.warning(
-            f"Hook {hook_id} was not found in HOOK_RECEIVED events, allowing resume",
-            hook_id=hook_id,
+        logger.bind(hook_id=hook_id).warning(
+            f"Hook {hook_id} was not found in HOOK_RECEIVED events, allowing resume"
         )
         return True
 
@@ -2545,11 +2444,9 @@ def _is_hook_still_relevant(hook_id: str, events: list[Any]) -> bool:
             if event_sequence > hook_received_sequence:
                 # There's a newer hook - this resume is stale
                 newer_hook_id = event.data.get("hook_id")
-                logger.debug(
+                logger.bind(hook_id=hook_id, newer_hook_id=newer_hook_id).debug(
                     f"Found newer hook {newer_hook_id} (seq {event_sequence}) "
-                    f"after triggered hook {hook_id} (received at seq {hook_received_sequence})",
-                    hook_id=hook_id,
-                    newer_hook_id=newer_hook_id,
+                    f"after triggered hook {hook_id} (received at seq {hook_received_sequence})"
                 )
                 return False
 
@@ -2635,12 +2532,13 @@ async def _resume_workflow_on_worker(
         events = await storage.get_events(run_id)
         hook_still_relevant = _is_hook_still_relevant(triggered_by_hook_id, events)
         if not hook_still_relevant:
-            logger.info(
-                f"Hook {triggered_by_hook_id} is no longer relevant (workflow moved past it), "
-                "skipping spurious resume",
+            logger.bind(
                 run_id=run_id,
                 workflow_name=run.workflow_name,
                 triggered_by_hook_id=triggered_by_hook_id,
+            ).info(
+                f"Hook {triggered_by_hook_id} is no longer relevant (workflow moved past it), "
+                "skipping spurious resume"
             )
             # Revert status back to SUSPENDED since we won't actually resume
             await storage.update_run_status(run_id=run_id, status=RunStatus.SUSPENDED)
@@ -2649,13 +2547,12 @@ async def _resume_workflow_on_worker(
     # Check for cancellation flag
     cancellation_requested = await storage.check_cancellation_flag(run_id)
 
-    logger.info(
-        f"Resuming workflow execution on worker: {run.workflow_name}",
+    logger.bind(
         run_id=run_id,
         workflow_name=run.workflow_name,
         current_status="running",
         cancellation_requested=cancellation_requested,
-    )
+    ).info(f"Resuming workflow execution on worker: {run.workflow_name}")
 
     # Get workflow function
     workflow_meta = get_workflow(run.workflow_name)
@@ -2725,10 +2622,8 @@ async def _resume_workflow_on_worker(
             result=serialize(result),
         )
 
-        logger.info(
-            f"Workflow resumed and completed on worker: {run.workflow_name}",
-            run_id=run_id,
-            workflow_name=run.workflow_name,
+        logger.bind(run_id=run_id, workflow_name=run.workflow_name).info(
+            f"Workflow resumed and completed on worker: {run.workflow_name}"
         )
 
         return result
@@ -2756,11 +2651,8 @@ async def _resume_workflow_on_worker(
             error=e.reason,
         )
 
-        logger.info(
-            f"Workflow cancelled on resume on worker: {run.workflow_name}",
-            run_id=run_id,
-            workflow_name=run.workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=run.workflow_name, reason=e.reason).info(
+            f"Workflow cancelled on resume on worker: {run.workflow_name}"
         )
 
         return None
@@ -2790,11 +2682,8 @@ async def _resume_workflow_on_worker(
         # Record STEP_SUSPENDED for an inline (force_local) step_hook suspension.
         await record_step_suspended_if_needed(storage, run_id, e)
 
-        logger.info(
-            f"Workflow suspended again on worker: {e.reason}",
-            run_id=run_id,
-            workflow_name=run.workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=run.workflow_name, reason=e.reason).info(
+            f"Workflow suspended again on worker: {e.reason}"
         )
 
         # For step dispatch suspensions, check if step already completed/failed
@@ -2886,10 +2775,8 @@ async def _resume_workflow_on_worker(
         # Cancel all running children (TERMINATE policy)
         await _handle_parent_completion(run_id, RunStatus.CONTINUED_AS_NEW, storage)
 
-        logger.info(
-            f"Workflow continued as new on resume: {run.workflow_name}",
-            old_run_id=run_id,
-            new_run_id=new_run_id,
+        logger.bind(old_run_id=run_id, new_run_id=new_run_id).info(
+            f"Workflow continued as new on resume: {run.workflow_name}"
         )
 
         return None
@@ -2913,13 +2800,9 @@ async def _resume_workflow_on_worker(
             error_type=error_type,
         )
 
-        logger.error(
-            f"Workflow failed on resume on worker: {run.workflow_name}",
-            run_id=run_id,
-            workflow_name=run.workflow_name,
-            error=error_msg,
-            exc_info=True,
-        )
+        logger.bind(
+            run_id=run_id, workflow_name=run.workflow_name, error=error_msg, exc_info=True
+        ).error(f"Workflow failed on resume on worker: {run.workflow_name}")
 
         raise
 
@@ -2957,13 +2840,12 @@ def schedule_workflow_resumption(
     now = datetime.now(UTC)
     delay_seconds = max(0, int((resume_at - now).total_seconds()))
 
-    logger.info(
-        f"SCHEDULE_RESUME: {triggered_by}",
+    logger.bind(
         run_id=run_id,
         resume_at=resume_at.isoformat(),
         delay_seconds=delay_seconds,
         triggered_by=triggered_by,
-    )
+    ).info(f"SCHEDULE_RESUME: {triggered_by}")
 
     # Schedule the resume task. Delayed (deadline) resumes hold their
     # singleton lock for the whole countdown; scoping them separately keeps
@@ -3011,12 +2893,9 @@ async def _handle_parent_completion(
     if not running_children:
         return
 
-    logger.info(
-        f"Cancelling {len(running_children)} child workflow(s) due to parent {status.value}",
-        parent_run_id=run_id,
-        parent_status=status.value,
-        child_count=len(running_children),
-    )
+    logger.bind(
+        parent_run_id=run_id, parent_status=status.value, child_count=len(running_children)
+    ).info(f"Cancelling {len(running_children)} child workflow(s) due to parent {status.value}")
 
     # Cancel each running child
     for child in running_children:
@@ -3051,20 +2930,16 @@ async def _handle_parent_completion(
                 )
                 await storage.record_event(cancel_event)
 
-            logger.info(
-                f"Cancelled child workflow: {child.workflow_name}",
+            logger.bind(
                 parent_run_id=run_id,
                 child_run_id=child.run_id,
                 child_workflow_name=child.workflow_name,
-            )
+            ).info(f"Cancelled child workflow: {child.workflow_name}")
 
         except Exception as e:
             # Log error but don't fail parent completion
-            logger.error(
-                f"Failed to cancel child workflow: {child.workflow_name}",
-                parent_run_id=run_id,
-                child_run_id=child.run_id,
-                error=str(e),
+            logger.bind(parent_run_id=run_id, child_run_id=child.run_id, error=str(e)).error(
+                f"Failed to cancel child workflow: {child.workflow_name}"
             )
 
 

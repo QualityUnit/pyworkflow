@@ -127,10 +127,8 @@ async def start_child_workflow(
 
     # Check if child already completed (replay from events)
     if ctx.has_child_result(child_id):
-        logger.debug(
-            f"[replay] Child workflow {child_id} already completed",
-            run_id=ctx.run_id,
-            child_id=child_id,
+        logger.bind(run_id=ctx.run_id, child_id=child_id).debug(
+            f"[replay] Child workflow {child_id} already completed"
         )
         cached = ctx.get_child_result(child_id)
 
@@ -162,10 +160,8 @@ async def start_child_workflow(
         child_run = await storage.get_run(existing_child_run_id)
 
         if child_run:
-            logger.debug(
-                f"[recovery] Found pending child {child_id} with status {child_run.status}",
-                run_id=ctx.run_id,
-                child_run_id=existing_child_run_id,
+            logger.bind(run_id=ctx.run_id, child_run_id=existing_child_run_id).debug(
+                f"[recovery] Found pending child {child_id} with status {child_run.status}"
             )
 
             if child_run.status == RunStatus.COMPLETED:
@@ -173,10 +169,8 @@ async def start_child_workflow(
                 from pyworkflow.serialization.decoder import deserialize
 
                 result = deserialize(child_run.result) if child_run.result else None
-                logger.info(
-                    f"[recovery] Child {child_id} already completed, using cached result",
-                    run_id=ctx.run_id,
-                    child_run_id=existing_child_run_id,
+                logger.bind(run_id=ctx.run_id, child_run_id=existing_child_run_id).info(
+                    f"[recovery] Child {child_id} already completed, using cached result"
                 )
 
                 if wait_for_completion:
@@ -192,10 +186,8 @@ async def start_child_workflow(
 
             elif child_run.status == RunStatus.FAILED:
                 # Child failed while we were recovering
-                logger.info(
-                    f"[recovery] Child {child_id} already failed",
-                    run_id=ctx.run_id,
-                    child_run_id=existing_child_run_id,
+                logger.bind(run_id=ctx.run_id, child_run_id=existing_child_run_id).info(
+                    f"[recovery] Child {child_id} already failed"
                 )
                 if wait_for_completion:
                     raise ChildWorkflowFailedError(
@@ -219,12 +211,11 @@ async def start_child_workflow(
                 RunStatus.SUSPENDED,
             ):
                 # Child is still running - wait for it, don't start a new one
-                logger.info(
-                    f"[recovery] Child {child_id} still running, waiting for existing child",
+                logger.bind(
                     run_id=ctx.run_id,
                     child_run_id=existing_child_run_id,
                     child_status=child_run.status.value,
-                )
+                ).info(f"[recovery] Child {child_id} still running, waiting for existing child")
 
                 if not wait_for_completion:
                     return ChildWorkflowHandle(
@@ -264,11 +255,8 @@ async def start_child_workflow(
 
     if not wait_for_completion:
         # Fire-and-forget: return handle immediately
-        logger.info(
-            f"Started child workflow (fire-and-forget): {child_workflow_name}",
-            parent_run_id=ctx.run_id,
-            child_run_id=child_run_id,
-            child_id=child_id,
+        logger.bind(parent_run_id=ctx.run_id, child_run_id=child_run_id, child_id=child_id).info(
+            f"Started child workflow (fire-and-forget): {child_workflow_name}"
         )
         return ChildWorkflowHandle(
             child_id=child_id,
@@ -279,11 +267,8 @@ async def start_child_workflow(
         )
 
     # Wait for completion
-    logger.info(
-        f"Started child workflow (waiting): {child_workflow_name}",
-        parent_run_id=ctx.run_id,
-        child_run_id=child_run_id,
-        child_id=child_id,
+    logger.bind(parent_run_id=ctx.run_id, child_run_id=child_run_id, child_id=child_id).info(
+        f"Started child workflow (waiting): {child_workflow_name}"
     )
 
     if _is_step_worker:
@@ -431,10 +416,8 @@ async def _poll_child_completion(
     start_time = loop.time()
     interval = poll_interval
 
-    logger.debug(
-        f"Polling for child workflow completion: {child_run_id}",
-        child_run_id=child_run_id,
-        child_workflow_name=child_workflow_name,
+    logger.bind(child_run_id=child_run_id, child_workflow_name=child_workflow_name).debug(
+        f"Polling for child workflow completion: {child_run_id}"
     )
 
     while True:
@@ -448,11 +431,9 @@ async def _poll_child_completion(
                 from pyworkflow.serialization.decoder import deserialize
 
                 result = deserialize(run.result) if run.result else None
-                logger.info(
-                    f"Child workflow completed: {child_run_id}",
-                    child_run_id=child_run_id,
-                    child_workflow_name=child_workflow_name,
-                )
+                logger.bind(
+                    child_run_id=child_run_id, child_workflow_name=child_workflow_name
+                ).info(f"Child workflow completed: {child_run_id}")
                 return result
             elif run.status == RunStatus.FAILED:
                 raise ChildWorkflowFailedError(

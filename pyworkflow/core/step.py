@@ -137,9 +137,8 @@ def step(
             # Transient mode: execute directly without event sourcing
             # Retries are still supported via direct execution
             if not ctx.is_durable:
-                logger.debug(
-                    f"Step {step_name} in transient mode, executing directly",
-                    run_id=ctx.run_id,
+                logger.bind(run_id=ctx.run_id).debug(
+                    f"Step {step_name} in transient mode, executing directly"
                 )
                 # Validate parameters before execution
                 validate_step_parameters(func, args, kwargs, step_name)
@@ -156,12 +155,11 @@ def step(
             # and skip this check if it were inside the should_execute_step block
             if ctx.has_step_failed(step_id):
                 error_info = ctx.get_step_failure(step_id)
-                logger.error(
-                    f"Step {step_name} failed on remote worker",
+                logger.bind(
                     run_id=ctx.run_id,
                     step_id=step_id,
                     error=error_info.get("error") if error_info else "Unknown error",
-                )
+                ).error(f"Step {step_name} failed on remote worker")
                 raise FatalError(
                     f"Step {step_name} failed: "
                     f"{error_info.get('error') if error_info else 'Unknown error'}"
@@ -169,20 +167,16 @@ def step(
 
             # Check if step has already completed (replay)
             if not ctx.should_execute_step(step_id):
-                logger.debug(
-                    f"Step {step_name} already completed, using cached result",
-                    run_id=ctx.run_id,
-                    step_id=step_id,
+                logger.bind(run_id=ctx.run_id, step_id=step_id).debug(
+                    f"Step {step_name} already completed, using cached result"
                 )
                 return ctx.get_step_result(step_id)
 
             # Check if step is already in progress (dispatched to Celery but not completed)
             # This prevents re-dispatch during resume when step is still running/retrying
             if ctx.is_step_in_progress(step_id):
-                logger.debug(
-                    f"Step {step_name} already in progress, waiting for completion",
-                    run_id=ctx.run_id,
-                    step_id=step_id,
+                logger.bind(run_id=ctx.run_id, step_id=step_id).debug(
+                    f"Step {step_name} already in progress, waiting for completion"
                 )
                 # Re-suspend and wait for existing task to complete
                 raise SuspensionSignal(
@@ -235,13 +229,12 @@ def step(
                     now = datetime.now(UTC)
                     if now < resume_at:
                         # Not ready to retry yet - re-raise suspension
-                        logger.debug(
-                            f"Retry delay not elapsed for {step_name}, re-suspending",
+                        logger.bind(
                             run_id=ctx.run_id,
                             step_id=step_id,
                             current_attempt=current_attempt,
                             resume_at=resume_at.isoformat(),
-                        )
+                        ).debug(f"Retry delay not elapsed for {step_name}, re-suspending")
                         raise SuspensionSignal(
                             reason=f"retry:{step_id}",
                             resume_at=resume_at,
@@ -280,13 +273,9 @@ def step(
                 # counts the steps this pass has run, in memory.
                 ctx.count_inline_step()
 
-            logger.info(
-                f"Executing step: {step_name} (attempt {current_attempt}/{max_retries + 1})",
-                run_id=ctx.run_id,
-                step_id=step_id,
-                step_name=step_name,
-                attempt=current_attempt,
-            )
+            logger.bind(
+                run_id=ctx.run_id, step_id=step_id, step_name=step_name, attempt=current_attempt
+            ).info(f"Executing step: {step_name} (attempt {current_attempt}/{max_retries + 1})")
 
             # Check for cancellation before executing step
             await ctx.check_cancellation()
@@ -320,11 +309,7 @@ def step(
                 # Clear retry state on success
                 ctx.clear_retry_state(step_id)
 
-                logger.info(
-                    f"Step completed: {step_name}",
-                    run_id=ctx.run_id,
-                    step_id=step_id,
-                )
+                logger.bind(run_id=ctx.run_id, step_id=step_id).info(f"Step completed: {step_name}")
 
                 # Record tracing span for locally executed step
                 _record_step_tracing(ctx, step_name, step_id, is_generator, result, args, kwargs)
@@ -333,20 +318,15 @@ def step(
 
             except SuspensionSignal:
                 # step_hook() raised SuspensionSignal — propagate to suspend workflow
-                logger.info(
-                    f"Step suspended via step_hook: {step_name}",
-                    run_id=ctx.run_id,
-                    step_id=step_id,
+                logger.bind(run_id=ctx.run_id, step_id=step_id).info(
+                    f"Step suspended via step_hook: {step_name}"
                 )
                 raise
 
             except FatalError as e:
                 # Fatal error - don't retry
-                logger.error(
-                    f"Step failed (fatal): {step_name}",
-                    run_id=ctx.run_id,
-                    step_id=step_id,
-                    error=str(e),
+                logger.bind(run_id=ctx.run_id, step_id=step_id, error=str(e)).error(
+                    f"Step failed (fatal): {step_name}"
                 )
 
                 # Record failure event
@@ -389,14 +369,15 @@ def step(
 
                     resume_at = datetime.now(UTC) + timedelta(seconds=delay_seconds)
 
-                    logger.warning(
-                        f"Step failed (retriable): {step_name}, "
-                        f"retrying in {delay_seconds}s (attempt {next_attempt}/{max_retries + 1})",
+                    logger.bind(
                         run_id=ctx.run_id,
                         step_id=step_id,
                         error=str(e),
                         current_attempt=current_attempt,
                         next_attempt=next_attempt,
+                    ).warning(
+                        f"Step failed (retriable): {step_name}, "
+                        f"retrying in {delay_seconds}s (attempt {next_attempt}/{max_retries + 1})"
                     )
 
                     # Record STEP_FAILED event
@@ -447,13 +428,12 @@ def step(
 
                 else:
                     # Max retries exhausted
-                    logger.error(
-                        f"Step failed after {max_retries + 1} attempts: {step_name}",
+                    logger.bind(
                         run_id=ctx.run_id,
                         step_id=step_id,
                         error=str(e),
                         total_attempts=current_attempt,
-                    )
+                    ).error(f"Step failed after {max_retries + 1} attempts: {step_name}")
 
                     # Record final STEP_FAILED event
                     # is_retryable=False since we've exhausted all retries
@@ -552,18 +532,16 @@ async def _execute_with_retries(
                 # Calculate delay
                 delay = _get_retry_delay(retry_delay, attempt)
 
-                logger.warning(
+                logger.bind(error=str(e)).warning(
                     f"Step {step_name} failed (attempt {attempt + 1}/{max_retries + 1}), "
-                    f"retrying in {delay}s",
-                    error=str(e),
+                    f"retrying in {delay}s"
                 )
 
                 await asyncio.sleep(delay)
             else:
                 # All retries exhausted
-                logger.error(
-                    f"Step {step_name} failed after {max_retries + 1} attempts",
-                    error=str(e),
+                logger.bind(error=str(e)).error(
+                    f"Step {step_name} failed after {max_retries + 1} attempts"
                 )
 
     assert last_error is not None  # mypy: guaranteed by loop logic
@@ -696,10 +674,8 @@ async def _dispatch_step_to_celery(
     from pyworkflow.celery.tasks import execute_step_task
     from pyworkflow.engine.events import EventType
 
-    logger.info(
-        f"Dispatching step to Celery worker: {step_name}",
-        run_id=ctx.run_id,
-        step_id=step_id,
+    logger.bind(run_id=ctx.run_id, step_id=step_id).info(
+        f"Dispatching step to Celery worker: {step_name}"
     )
 
     # Defense-in-depth: check if STEP_STARTED was already recorded for this step.
@@ -717,10 +693,8 @@ async def _dispatch_step_to_celery(
         for evt in events
     )
     if already_started and not was_suspended:
-        logger.info(
-            f"Step {step_name} already has STEP_STARTED event, re-suspending (task running)",
-            run_id=ctx.run_id,
-            step_id=step_id,
+        logger.bind(run_id=ctx.run_id, step_id=step_id).info(
+            f"Step {step_name} already has STEP_STARTED event, re-suspending (task running)"
         )
         raise SuspensionSignal(
             reason=f"step_dispatch:{step_id}",
@@ -775,11 +749,8 @@ async def _dispatch_step_to_celery(
         is_generator=is_generator,
     )
 
-    logger.info(
-        f"Step dispatched to Celery: {step_name}",
-        run_id=ctx.run_id,
-        step_id=step_id,
-        task_id=task_result.id,
+    logger.bind(run_id=ctx.run_id, step_id=step_id, task_id=task_result.id).info(
+        f"Step dispatched to Celery: {step_name}"
     )
 
     # Raise suspension signal - workflow will pause until step completes

@@ -141,10 +141,7 @@ class LocalScheduler:
         should_run, reason = await self._check_overlap_policy(schedule)
 
         if not should_run:
-            logger.info(
-                f"Skipping schedule: {reason}",
-                schedule_id=schedule.schedule_id,
-            )
+            logger.bind(schedule_id=schedule.schedule_id).info(f"Skipping schedule: {reason}")
             schedule.skipped_runs += 1
             schedule.next_run_time = calculate_next_run_time(schedule.spec, last_run=now, now=now)
             await self.storage.update_schedule(schedule)

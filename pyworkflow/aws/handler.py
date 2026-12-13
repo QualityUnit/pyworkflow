@@ -17,6 +17,7 @@ from loguru import logger
 from pyworkflow.context import reset_context, set_context
 
 from .context import AWSWorkflowContext
+from .event_kwargs import EventSignature
 
 if TYPE_CHECKING:
     from aws_durable_execution_sdk_python import DurableContext
@@ -81,6 +82,16 @@ def aws_workflow_handler(workflow_fn: F) -> Callable[[dict[str, Any], Any], Any]
         def durable_execution(f):
             return f  # no-op decorator
 
+    # The event is caller-controlled: it is checked against the workflow's
+    # signature (read once, on first use) before it becomes kwargs.
+    event_signature: EventSignature | None = None
+
+    def event_kwargs(event: Any) -> dict[str, Any]:
+        nonlocal event_signature
+        if event_signature is None:
+            event_signature = EventSignature.from_workflow(workflow_fn)
+        return event_signature.kwargs_from_event(event)
+
     @durable_execution
     @functools.wraps(workflow_fn)
     def lambda_handler(event: dict[str, Any], context: Any) -> Any:
@@ -88,7 +99,10 @@ def aws_workflow_handler(workflow_fn: F) -> Callable[[dict[str, Any], Any], Any]
         AWS Lambda handler that executes the PyWorkflow workflow.
 
         Args:
-            event: Lambda event payload (passed as kwargs to workflow)
+            event: Lambda event payload. Its keys become the workflow's kwargs
+                after a check against the workflow's signature: keys starting
+                with "_" are rejected, keys the workflow doesn't accept are
+                dropped, and values must match the parameters' annotations.
             context: AWS DurableContext for checkpointing
 
         Returns:
@@ -111,6 +125,8 @@ def aws_workflow_handler(workflow_fn: F) -> Callable[[dict[str, Any], Any], Any]
         token = set_context(aws_ctx)
 
         try:
+            kwargs = event_kwargs(event)
+
             # Execute the workflow (no longer pass ctx explicitly)
             if asyncio.iscoroutinefunction(workflow_fn):
                 # Async workflow - run in event loop
@@ -124,14 +140,14 @@ def aws_workflow_handler(workflow_fn: F) -> Callable[[dict[str, Any], Any], Any]
                     import concurrent.futures
 
                     with concurrent.futures.ThreadPoolExecutor() as executor:
-                        future = executor.submit(asyncio.run, workflow_fn(**event))
+                        future = executor.submit(asyncio.run, workflow_fn(**kwargs))
                         result = future.result()
                 else:
                     # Normal Lambda execution
-                    result = asyncio.run(workflow_fn(**event))
+                    result = asyncio.run(workflow_fn(**kwargs))
             else:
                 # Sync workflow - execute directly
-                result = workflow_fn(**event)
+                result = workflow_fn(**kwargs)
 
             logger.info(f"AWS workflow completed: {workflow_name}")
             return result

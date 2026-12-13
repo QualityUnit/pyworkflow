@@ -91,8 +91,8 @@ def parse_duration_string(duration: str) -> int:
         >>> parse_duration_string("1w")
         604800
     """
-    pattern = r"^(\d+)([smhdw])$"
-    match = re.match(pattern, duration.lower().strip())
+    # ASCII digits only: \d would also accept other scripts' digits ("١٠s").
+    match = re.fullmatch(r"([0-9]+)([smhdw])", duration.lower().strip())
 
     if not match:
         raise ValueError(

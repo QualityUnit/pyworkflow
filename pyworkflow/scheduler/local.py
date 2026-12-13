@@ -12,8 +12,8 @@ from loguru import logger
 
 from pyworkflow.primitives.schedule import trigger_schedule
 from pyworkflow.storage.base import StorageBackend
-from pyworkflow.storage.schemas import OverlapPolicy, Schedule
-from pyworkflow.utils.schedule import calculate_next_run_time
+from pyworkflow.storage.schemas import OverlapPolicy, Schedule, ScheduleStatus
+from pyworkflow.utils.schedule import set_next_run_time_or_pause
 
 
 class LocalScheduler:
@@ -146,7 +146,7 @@ class LocalScheduler:
                 schedule_id=schedule.schedule_id,
             )
             schedule.skipped_runs += 1
-            schedule.next_run_time = calculate_next_run_time(schedule.spec, last_run=now, now=now)
+            set_next_run_time_or_pause(schedule, last_run=now, now=now)
             await self.storage.update_schedule(schedule)
             return
 
@@ -169,10 +169,13 @@ class LocalScheduler:
                 schedule_id=schedule.schedule_id,
                 error=str(e),
             )
-            # Update failed runs count
-            schedule.failed_runs += 1
-            schedule.next_run_time = calculate_next_run_time(schedule.spec, last_run=now, now=now)
-            await self.storage.update_schedule(schedule)
+            # Update failed runs count. Re-read the schedule: trigger_schedule may
+            # have paused it because its spec cannot produce a next run time.
+            current = await self.storage.get_schedule(schedule.schedule_id) or schedule
+            current.failed_runs += 1
+            if current.status == ScheduleStatus.ACTIVE:
+                set_next_run_time_or_pause(current, last_run=now, now=now)
+            await self.storage.update_schedule(current)
 
     async def _check_overlap_policy(self, schedule: Schedule) -> tuple[bool, str]:
         """

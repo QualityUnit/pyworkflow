@@ -6,14 +6,49 @@ Uses croniter for cron expression parsing.
 """
 
 import random
-from datetime import datetime, timedelta
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from croniter import CroniterBadDateError, CroniterError, croniter
 from loguru import logger
 
-from pyworkflow.storage.schemas import CalendarSpec, ScheduleSpec
+from pyworkflow.storage.schemas import CalendarSpec, Schedule, ScheduleSpec, ScheduleStatus
 from pyworkflow.utils.duration import parse_duration
+
+# Limits checked when a schedule is created, updated or resumed
+# (validate_schedule_spec). Schedules already stored are not re-checked, but a
+# spec that can no longer produce a next run pauses its schedule
+# (set_next_run_time_or_pause) instead of failing on every scheduler tick.
+
+#: Shortest interval a schedule may use.
+MIN_INTERVAL_SECONDS = 10
+#: Shortest interval with ``allow_schedule_seconds`` enabled.
+MIN_INTERVAL_SECONDS_ALLOW_SECONDS = 1
+#: Longest interval or jitter a schedule may use. Keeps run-time date
+#: arithmetic far from the limits of datetime.
+MAX_SCHEDULE_DURATION_SECONDS = 366 * 86400
+#: Most entries a calendar spec may list (each is searched up to a year ahead).
+MAX_CALENDAR_ENTRIES = 100
+#: Longest cron expression accepted.
+MAX_CRON_LENGTH = 256
+
+# Largest day of each month (February counts its leap day).
+_MAX_DAY_OF_MONTH = {
+    1: 31,
+    2: 29,
+    3: 31,
+    4: 30,
+    5: 31,
+    6: 30,
+    7: 31,
+    8: 31,
+    9: 30,
+    10: 31,
+    11: 30,
+    12: 31,
+}
 
 
 def calculate_next_run_time(
@@ -173,6 +208,8 @@ def _next_interval_time(
         Next interval execution time
     """
     interval_seconds = parse_duration(interval)
+    if interval_seconds <= 0:
+        raise ValueError(f"Schedule interval must be positive: {interval!r}")
 
     if last_run is None:
         # First run - start immediately (at base_time)
@@ -338,6 +375,8 @@ def calculate_backfill_times(
     if spec.interval:
         # Calculate what the last run would have been before start_time
         interval_seconds = parse_duration(spec.interval)
+        if interval_seconds <= 0:
+            raise ValueError(f"Schedule interval must be positive: {spec.interval!r}")
         if spec.start_at and spec.start_at < start_time:
             # Calculate intervals since start_at
             elapsed = (start_time - spec.start_at).total_seconds()
@@ -368,12 +407,17 @@ def calculate_backfill_times(
     return times
 
 
-def validate_cron_expression(cron_expr: str) -> bool:
+def validate_cron_expression(cron_expr: str, *, allow_seconds: bool = False) -> bool:
     """
     Validate a cron expression.
 
     Args:
         cron_expr: Cron expression to validate
+        allow_seconds: Accept a seconds field (the optional sixth field) that
+            matches more than one second of the minute, e.g. "* * * * * *".
+            Without it, a seconds field must be a single number, so the
+            expression fires at most once a minute like a standard
+            five-field cron.
 
     This checks syntax only. Whether the expression still has a future run
     depends on the schedule's timezone and start time; create_schedule() and
@@ -387,11 +431,190 @@ def validate_cron_expression(cron_expr: str) -> bool:
         True
         >>> validate_cron_expression("invalid")
         False
+        >>> validate_cron_expression("* * * * * *")
+        False
+        >>> validate_cron_expression("* * * * * *", allow_seconds=True)
+        True
     """
+    if not isinstance(cron_expr, str) or len(cron_expr) > MAX_CRON_LENGTH:
+        return False
+    normalized = normalize_cron_expression(cron_expr)
+    if not normalized.isascii():
+        return False
+    if not allow_seconds and not _seconds_field_is_single_value(normalized):
+        return False
     try:
-        croniter(normalize_cron_expression(cron_expr))
+        croniter(normalized)
         return True
     except (CroniterError, ValueError, KeyError):
+        return False
+
+
+def _seconds_field_is_single_value(normalized_cron: str) -> bool:
+    """True unless the cron has a seconds field matching more than one second."""
+    fields = normalized_cron.split(" ")
+    if len(fields) < 6:
+        return True
+    # croniter reads a sixth field as seconds (and a seventh as the year).
+    return re.fullmatch(r"[0-9]{1,2}", fields[5]) is not None
+
+
+def validate_schedule_spec(spec: ScheduleSpec, *, allow_seconds: bool = False) -> None:
+    """
+    Check a schedule spec against the limits a new or changed schedule must meet.
+
+    - It has a cron, interval or calendar.
+    - The timezone is a known IANA name.
+    - The cron parses, uses ASCII only, is at most MAX_CRON_LENGTH long, and
+      fires at most once a minute (see validate_cron_expression).
+    - The interval is between MIN_INTERVAL_SECONDS and
+      MAX_SCHEDULE_DURATION_SECONDS; the jitter at most the latter.
+    - The calendar has at most MAX_CALENDAR_ENTRIES entries, each with fields
+      in range and a day of month that its month can have.
+
+    Args:
+        spec: Schedule specification
+        allow_seconds: Accept cron seconds fields and intervals down to
+            MIN_INTERVAL_SECONDS_ALLOW_SECONDS (``allow_schedule_seconds``
+            in the PyWorkflow config).
+
+    Raises:
+        InvalidScheduleError: The spec breaks one of these limits.
+    """
+    from pyworkflow.core.exceptions import InvalidScheduleError
+
+    if not spec.cron and not spec.interval and not spec.calendar:
+        raise InvalidScheduleError("Schedule spec must have cron, interval, or calendar")
+
+    try:
+        if not isinstance(spec.timezone, str):
+            raise TypeError("timezone must be a string")
+        ZoneInfo(spec.timezone)
+    except Exception as e:
+        raise InvalidScheduleError(f"Invalid schedule timezone: {spec.timezone!r}") from e
+
+    if spec.cron:
+        _validate_cron_spec(spec.cron, allow_seconds=allow_seconds)
+
+    if spec.interval:
+        minimum = MIN_INTERVAL_SECONDS_ALLOW_SECONDS if allow_seconds else MIN_INTERVAL_SECONDS
+        seconds = _schedule_duration_seconds(spec.interval, "interval")
+        if seconds < minimum:
+            hint = "" if allow_seconds else " (allow_schedule_seconds lowers it to 1s)"
+            raise InvalidScheduleError(
+                f"Schedule interval {spec.interval!r} is shorter than the minimum of "
+                f"{minimum}s{hint}"
+            )
+
+    if spec.jitter:
+        _schedule_duration_seconds(spec.jitter, "jitter")
+
+    if spec.calendar:
+        _validate_calendar(spec.calendar)
+
+
+def _validate_cron_spec(cron: Any, *, allow_seconds: bool) -> None:
+    from pyworkflow.core.exceptions import InvalidScheduleError
+
+    if not isinstance(cron, str):
+        raise InvalidScheduleError("Cron expression must be a string")
+    if len(cron) > MAX_CRON_LENGTH:
+        raise InvalidScheduleError(f"Cron expression is longer than {MAX_CRON_LENGTH} characters")
+    if validate_cron_expression(cron, allow_seconds=allow_seconds):
+        return
+    if not allow_seconds and validate_cron_expression(cron, allow_seconds=True):
+        raise InvalidScheduleError(
+            f"Cron expression fires more than once a minute: {cron}. Its seconds field "
+            "must be a single number unless allow_schedule_seconds is enabled"
+        )
+    raise InvalidScheduleError(f"Invalid cron expression: {cron}")
+
+
+def _schedule_duration_seconds(value: Any, name: str) -> int:
+    """Parse an interval or jitter, enforcing ASCII digits and the maximum."""
+    from pyworkflow.core.exceptions import InvalidScheduleError
+
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise InvalidScheduleError(f"Schedule {name} must be a duration string like '5m'")
+    try:
+        seconds = parse_duration(value)
+    except ValueError as e:
+        raise InvalidScheduleError(f"Invalid schedule {name}: {value!r}") from e
+    if seconds < 0 or seconds > MAX_SCHEDULE_DURATION_SECONDS:
+        raise InvalidScheduleError(
+            f"Schedule {name} {value!r} is outside 0s..{MAX_SCHEDULE_DURATION_SECONDS // 86400}d"
+        )
+    return seconds
+
+
+def _validate_calendar(calendar: Any) -> None:
+    from pyworkflow.core.exceptions import InvalidScheduleError
+
+    if not isinstance(calendar, list):
+        raise InvalidScheduleError("Schedule calendar must be a list of CalendarSpec")
+    if len(calendar) > MAX_CALENDAR_ENTRIES:
+        raise InvalidScheduleError(
+            f"Schedule calendar has more than {MAX_CALENDAR_ENTRIES} entries"
+        )
+
+    def field(entry: CalendarSpec, name: str, low: int, high: int, optional: bool) -> int | None:
+        value = getattr(entry, name)
+        if value is None and optional:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise InvalidScheduleError(
+                f"Calendar {name} must be an integer from {low} to {high}, got {value!r}"
+            )
+        return value
+
+    for entry in calendar:
+        if not isinstance(entry, CalendarSpec):
+            raise InvalidScheduleError("Schedule calendar entries must be CalendarSpec")
+        field(entry, "second", 0, 59, optional=False)
+        field(entry, "minute", 0, 59, optional=False)
+        field(entry, "hour", 0, 23, optional=False)
+        day = field(entry, "day_of_month", 1, 31, optional=True)
+        month = field(entry, "month", 1, 12, optional=True)
+        field(entry, "day_of_week", 0, 6, optional=True)
+        if day is not None and month is not None and day > _MAX_DAY_OF_MONTH[month]:
+            raise InvalidScheduleError(f"Calendar day {day} never occurs in month {month}")
+
+
+def set_next_run_time_or_pause(
+    schedule: Schedule,
+    *,
+    last_run: datetime | None,
+    now: datetime | None = None,
+) -> bool:
+    """
+    Set a stored schedule's next_run_time from its spec, without raising.
+
+    A spec stored before create_schedule()/update_schedule() checked it (an
+    interval of "0s", a jitter too large for date arithmetic, a calendar field
+    out of range) can make calculate_next_run_time() raise. Left alone, such a
+    schedule stays due and fails on every scheduler tick. Instead it is paused
+    with no next run, and the error is logged. Updating its spec and resuming
+    it re-enables it. The caller persists the schedule.
+
+    Returns:
+        True if next_run_time was set (None when the schedule has ended),
+        False if the schedule was paused.
+    """
+    try:
+        schedule.next_run_time = calculate_next_run_time(schedule.spec, last_run=last_run, now=now)
+        return True
+    except Exception as e:
+        logger.error(
+            "Pausing schedule: its spec cannot produce a next run time. "
+            "Update the schedule's spec, then resume it.",
+            schedule_id=schedule.schedule_id,
+            workflow_name=schedule.workflow_name,
+            error_type=type(e).__name__,
+            error=str(e),
+        )
+        schedule.status = ScheduleStatus.PAUSED
+        schedule.next_run_time = None
+        schedule.updated_at = datetime.now(UTC)
         return False
 
 

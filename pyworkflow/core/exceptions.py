@@ -146,8 +146,8 @@ class RetryableError(WorkflowError):
         """Parse duration string like '30s', '5m', '1h' into seconds."""
         import re
 
-        pattern = r"^(\d+)([smhdw])$"
-        match = re.match(pattern, duration.lower())
+        # ASCII digits only, as in pyworkflow.utils.duration.
+        match = re.fullmatch(r"([0-9]+)([smhdw])", duration.lower())
         if not match:
             raise ValueError(f"Invalid duration format: {duration}")
 

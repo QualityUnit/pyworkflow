@@ -138,7 +138,7 @@ class TestPostgresStorageBackendConnection:
 
         with patch("asyncpg.create_pool", side_effect=mock_create_pool) as mock_create:
             # Mock the schema initialization
-            backend._initialize_schema = AsyncMock()
+            backend._ensure_schema = AsyncMock()
 
             await backend.connect()
 

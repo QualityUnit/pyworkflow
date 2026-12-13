@@ -183,6 +183,7 @@ class TestMigrationRunner:
                 self.has_existing_schema = False
                 self.applied_migrations: list[int] = []
                 self.baseline_recorded = False
+                self.recorded_versions: list[int] = []
 
             async def ensure_schema_versions_table(self):
                 self.ensure_called = True
@@ -195,7 +196,8 @@ class TestMigrationRunner:
 
             async def record_baseline_version(self, version: int, description: str):
                 self.baseline_recorded = True
-                self.current_version = version
+                self.recorded_versions.append(version)
+                self.current_version = max(self.current_version, version)
 
             async def apply_migration(self, migration):
                 self.applied_migrations.append(migration.version)
@@ -257,6 +259,80 @@ class TestMigrationRunner:
         assert len(applied) == 0
         assert mock_runner.applied_migrations == []
 
+    def _register_with_baseline(self, runner):
+        runner.registry.register(Migration(version=1, description="V1", up_sql="SELECT 1"))
+        runner.registry.register(Migration(version=2, description="V2", up_sql="SELECT 1"))
+        runner.registry.register(
+            Migration(version=3, description="V3 baseline", up_sql="SELECT 1", baseline=True)
+        )
+        runner.registry.register(Migration(version=4, description="V4", up_sql="SELECT 1"))
+
+    @pytest.mark.asyncio
+    async def test_fresh_database_applies_latest_baseline_not_history(self, mock_runner):
+        """A fresh database applies the baseline, stamps earlier versions, then the rest."""
+        self._register_with_baseline(mock_runner)
+
+        applied = await mock_runner.run_migrations()
+
+        assert mock_runner.applied_migrations == [3, 4]
+        assert mock_runner.recorded_versions == [2, 1]
+        assert [a.version for a in applied] == [3, 4]
+
+    @pytest.mark.asyncio
+    async def test_fresh_bootstrap_interrupted_in_baseline_retries_baseline(self, mock_runner):
+        """Earlier versions are stamped before the baseline runs, so a crash inside
+        the baseline leaves version 2 (not an unversioned schema), and the next start
+        re-applies the idempotent baseline instead of replaying history."""
+        self._register_with_baseline(mock_runner)
+        original_apply = mock_runner.apply_migration
+
+        async def crash(migration):
+            mock_runner.has_existing_schema = True  # some tables were created
+            raise RuntimeError("process died")
+
+        mock_runner.apply_migration = crash
+        with pytest.raises(RuntimeError):
+            await mock_runner.run_migrations()
+        assert mock_runner.current_version == 2
+
+        mock_runner.apply_migration = original_apply
+        await mock_runner.run_migrations()
+
+        assert mock_runner.applied_migrations == [3, 4]
+        assert mock_runner.recorded_versions == [2, 1]
+
+    @pytest.mark.asyncio
+    async def test_existing_database_applies_baseline_as_catch_up(self, mock_runner):
+        """A database below the baseline applies it like any other migration."""
+        self._register_with_baseline(mock_runner)
+        mock_runner.current_version = 2
+
+        applied = await mock_runner.run_migrations()
+
+        assert mock_runner.applied_migrations == [3, 4]
+        assert mock_runner.recorded_versions == []
+        assert [a.version for a in applied] == [3, 4]
+
+    @pytest.mark.asyncio
+    async def test_unversioned_existing_schema_still_starts_at_v1(self, mock_runner):
+        """Tables without schema_versions are pre-migration installs: v1, then replay."""
+        self._register_with_baseline(mock_runner)
+        mock_runner.has_existing_schema = True
+
+        await mock_runner.run_migrations()
+
+        assert mock_runner.recorded_versions == [1]
+        assert mock_runner.applied_migrations == [2, 3, 4]
+
+    def test_get_latest_baseline(self):
+        registry = MigrationRegistry()
+        assert registry.get_latest_baseline() is None
+        registry.register(Migration(version=1, description="V1", up_sql="SELECT 1", baseline=True))
+        registry.register(Migration(version=2, description="V2", up_sql="SELECT 1"))
+        registry.register(Migration(version=3, description="V3", up_sql="SELECT 1", baseline=True))
+        latest = registry.get_latest_baseline()
+        assert latest is not None and latest.version == 3
+
 
 class TestAppliedMigration:
     """Test AppliedMigration dataclass."""
@@ -289,3 +365,12 @@ class TestGlobalRegistry:
         assert registry.get(2) is not None
         assert registry.get(1).description == "Baseline: original schema"
         assert "step_id" in registry.get(2).description.lower()
+
+    def test_global_registry_latest_is_a_baseline(self):
+        """Fresh databases are created by the latest baseline migration."""
+        from pyworkflow.storage.migrations.base import get_global_registry
+
+        registry = get_global_registry()
+        baseline = registry.get_latest_baseline()
+        assert baseline is not None
+        assert baseline.version == 8

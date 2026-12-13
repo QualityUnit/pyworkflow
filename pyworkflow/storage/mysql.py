@@ -56,8 +56,17 @@ class MySQLMigrationRunner(MigrationRunner):
         self._pool = pool
 
     async def ensure_schema_versions_table(self) -> None:
-        """Create schema_versions table if it doesn't exist."""
+        """Create schema_versions table if it doesn't exist.
+
+        Checks the catalog first, so a started database gets no DDL at all.
+        """
         async with self._pool.acquire() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = DATABASE() AND table_name = 'schema_versions'"
+            )
+            if await cur.fetchone():
+                return
             await cur.execute("""
                 CREATE TABLE IF NOT EXISTS schema_versions (
                     version INT PRIMARY KEY,
@@ -175,6 +184,8 @@ class MySQLMigrationRunner(MigrationRunner):
                                 PRIMARY KEY (signal_id, step_run_id)
                             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                         """)
+                    elif migration.version == 8:
+                        await self._v8_baseline(cur)
                     elif migration.up_func:
                         await migration.up_func(conn)
                     elif migration.up_sql and migration.up_sql != "SELECT 1":
@@ -192,6 +203,221 @@ class MySQLMigrationRunner(MigrationRunner):
             except Exception:
                 await conn.rollback()
                 raise
+
+    async def _v8_baseline(self, cur: aiomysql.Cursor) -> None:
+        """Migration v8 (baseline): the complete schema as of v8.
+
+        Every statement is CREATE TABLE IF NOT EXISTS with its indexes inline,
+        so an existing database only gets the tables it lacks. A fresh database
+        gets everything here instead of replaying v1..v7. (The pre-v8 inline
+        DDL for signals and stream_subscriptions had a trailing comma that no
+        MySQL/MariaDB server accepts; it is removed here.)
+
+        Never edit this method (CI enforces it): change the schema with a new
+        migration.
+        """
+        for _name, ddl in (
+            (
+                "workflow_runs",
+                """
+                CREATE TABLE IF NOT EXISTS workflow_runs (
+                    run_id VARCHAR(255) PRIMARY KEY,
+                    workflow_name VARCHAR(255) NOT NULL,
+                    status VARCHAR(50) NOT NULL,
+                    created_at DATETIME(6) NOT NULL,
+                    updated_at DATETIME(6) NOT NULL,
+                    started_at DATETIME(6),
+                    completed_at DATETIME(6),
+                    input_args LONGTEXT NOT NULL DEFAULT '[]',
+                    input_kwargs LONGTEXT NOT NULL DEFAULT '{}',
+                    result LONGTEXT,
+                    error LONGTEXT,
+                    idempotency_key VARCHAR(255),
+                    max_duration VARCHAR(255),
+                    metadata LONGTEXT DEFAULT '{}',
+                    recovery_attempts INT DEFAULT 0,
+                    max_recovery_attempts INT DEFAULT 3,
+                    recover_on_worker_loss BOOLEAN DEFAULT TRUE,
+                    parent_run_id VARCHAR(255),
+                    nesting_depth INT DEFAULT 0,
+                    continued_from_run_id VARCHAR(255),
+                    continued_to_run_id VARCHAR(255),
+                    INDEX idx_runs_status (status),
+                    INDEX idx_runs_workflow_name (workflow_name),
+                    INDEX idx_runs_created_at (created_at DESC),
+                    INDEX idx_runs_created_at_run_id (created_at DESC, run_id DESC),
+                    UNIQUE INDEX idx_runs_idempotency_key (idempotency_key),
+                    INDEX idx_runs_parent_run_id (parent_run_id),
+                    FOREIGN KEY (parent_run_id) REFERENCES workflow_runs(run_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "events",
+                """
+                CREATE TABLE IF NOT EXISTS events (
+                    event_id VARCHAR(255) PRIMARY KEY,
+                    run_id VARCHAR(255) NOT NULL,
+                    sequence INT NOT NULL,
+                    type VARCHAR(100) NOT NULL,
+                    timestamp DATETIME(6) NOT NULL,
+                    data LONGTEXT NOT NULL DEFAULT '{}',
+                    step_id VARCHAR(255),
+                    INDEX idx_events_run_id_sequence (run_id, sequence),
+                    INDEX idx_events_run_id_type (run_id, type),
+                    INDEX idx_events_run_id_step_id_type (run_id, step_id, type),
+                    FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "steps",
+                """
+                CREATE TABLE IF NOT EXISTS steps (
+                    step_id VARCHAR(255) PRIMARY KEY,
+                    run_id VARCHAR(255) NOT NULL,
+                    step_name VARCHAR(255) NOT NULL,
+                    status VARCHAR(50) NOT NULL,
+                    created_at DATETIME(6) NOT NULL,
+                    started_at DATETIME(6),
+                    completed_at DATETIME(6),
+                    input_args LONGTEXT NOT NULL DEFAULT '[]',
+                    input_kwargs LONGTEXT NOT NULL DEFAULT '{}',
+                    result LONGTEXT,
+                    error LONGTEXT,
+                    retry_count INT DEFAULT 0,
+                    INDEX idx_steps_run_id (run_id),
+                    FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "hooks",
+                """
+                CREATE TABLE IF NOT EXISTS hooks (
+                    run_id VARCHAR(255) NOT NULL,
+                    hook_id VARCHAR(255) NOT NULL,
+                    token VARCHAR(255) UNIQUE NOT NULL,
+                    created_at DATETIME(6) NOT NULL,
+                    received_at DATETIME(6),
+                    expires_at DATETIME(6),
+                    status VARCHAR(50) NOT NULL,
+                    payload LONGTEXT,
+                    metadata LONGTEXT DEFAULT '{}',
+                    PRIMARY KEY (run_id, hook_id),
+                    UNIQUE INDEX idx_hooks_token (token),
+                    INDEX idx_hooks_run_id (run_id),
+                    INDEX idx_hooks_status (status),
+                    FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "schedules",
+                """
+                CREATE TABLE IF NOT EXISTS schedules (
+                    schedule_id VARCHAR(255) PRIMARY KEY,
+                    workflow_name VARCHAR(255) NOT NULL,
+                    spec LONGTEXT NOT NULL,
+                    spec_type VARCHAR(50) NOT NULL,
+                    timezone VARCHAR(100),
+                    input_args LONGTEXT NOT NULL DEFAULT '[]',
+                    input_kwargs LONGTEXT NOT NULL DEFAULT '{}',
+                    status VARCHAR(50) NOT NULL,
+                    overlap_policy VARCHAR(50) NOT NULL,
+                    next_run_time DATETIME(6),
+                    last_run_time DATETIME(6),
+                    running_run_ids LONGTEXT DEFAULT '[]',
+                    metadata LONGTEXT DEFAULT '{}',
+                    created_at DATETIME(6) NOT NULL,
+                    updated_at DATETIME(6) NOT NULL,
+                    paused_at DATETIME(6),
+                    deleted_at DATETIME(6),
+                    INDEX idx_schedules_status (status),
+                    INDEX idx_schedules_next_run_time (next_run_time),
+                    INDEX idx_schedules_workflow_name (workflow_name)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "cancellation_flags",
+                """
+                CREATE TABLE IF NOT EXISTS cancellation_flags (
+                    run_id VARCHAR(255) PRIMARY KEY,
+                    created_at DATETIME(6) NOT NULL,
+                    FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "checkpoints",
+                """
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    step_run_id VARCHAR(255) PRIMARY KEY,
+                    data LONGTEXT NOT NULL,
+                    created_at DATETIME(6) NOT NULL,
+                    updated_at DATETIME(6) NOT NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "streams",
+                """
+                CREATE TABLE IF NOT EXISTS streams (
+                    stream_id VARCHAR(255) PRIMARY KEY,
+                    status VARCHAR(50) NOT NULL DEFAULT 'active',
+                    created_at DATETIME(6) NOT NULL,
+                    metadata LONGTEXT DEFAULT '{}'
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "signals",
+                """
+                CREATE TABLE IF NOT EXISTS signals (
+                    stream_run_id VARCHAR(255) NOT NULL,
+                    sequence INT NOT NULL,
+                    signal_id VARCHAR(255) NOT NULL,
+                    stream_id VARCHAR(255) NOT NULL,
+                    signal_type VARCHAR(255) NOT NULL,
+                    payload LONGTEXT NOT NULL DEFAULT '{}',
+                    published_at DATETIME(6) NOT NULL,
+                    source_run_id VARCHAR(255),
+                    metadata LONGTEXT DEFAULT '{}',
+                    PRIMARY KEY (stream_id, stream_run_id, sequence),
+                    UNIQUE INDEX idx_signals_signal_id (signal_id)
+                    /* stream_id is not FK-constrained — streams are code-defined */
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "stream_subscriptions",
+                """
+                CREATE TABLE IF NOT EXISTS stream_subscriptions (
+                    stream_id VARCHAR(255) NOT NULL,
+                    step_run_id VARCHAR(255) NOT NULL,
+                    signal_types LONGTEXT NOT NULL DEFAULT '[]',
+                    status VARCHAR(50) NOT NULL DEFAULT 'waiting',
+                    created_at DATETIME(6) NOT NULL,
+                    PRIMARY KEY (stream_id, step_run_id),
+                    INDEX idx_subscriptions_status (stream_id, status)
+                    /* stream_id is not FK-constrained — streams are code-defined */
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+            (
+                "signal_acknowledgments",
+                """
+                CREATE TABLE IF NOT EXISTS signal_acknowledgments (
+                    signal_id VARCHAR(255) NOT NULL,
+                    step_run_id VARCHAR(255) NOT NULL,
+                    acknowledged_at DATETIME(6) NOT NULL,
+                    PRIMARY KEY (signal_id, step_run_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """,
+            ),
+        ):
+            await cur.execute(ddl)
 
 
 class MySQLStorageBackend(StorageBackend):
@@ -267,204 +493,17 @@ class MySQLStorageBackend(StorageBackend):
             self._initialized = False
 
     async def _initialize_schema(self) -> None:
-        """Create database tables if they don't exist and run migrations."""
+        """Bring the schema to the latest migration.
+
+        Migrations are the only place schema DDL lives: a fresh database gets the
+        latest baseline migration, an existing one its pending migrations.
+        """
         if not self._pool:
             await self.connect()
 
         pool = self._ensure_connected()
-
-        # Run migrations first (handles schema versioning)
         runner = MySQLMigrationRunner(pool)
         await runner.run_migrations()
-
-        async with pool.acquire() as conn, conn.cursor() as cur:
-            # Workflow runs table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS workflow_runs (
-                        run_id VARCHAR(255) PRIMARY KEY,
-                        workflow_name VARCHAR(255) NOT NULL,
-                        status VARCHAR(50) NOT NULL,
-                        created_at DATETIME(6) NOT NULL,
-                        updated_at DATETIME(6) NOT NULL,
-                        started_at DATETIME(6),
-                        completed_at DATETIME(6),
-                        input_args LONGTEXT NOT NULL DEFAULT '[]',
-                        input_kwargs LONGTEXT NOT NULL DEFAULT '{}',
-                        result LONGTEXT,
-                        error LONGTEXT,
-                        idempotency_key VARCHAR(255),
-                        max_duration VARCHAR(255),
-                        metadata LONGTEXT DEFAULT '{}',
-                        recovery_attempts INT DEFAULT 0,
-                        max_recovery_attempts INT DEFAULT 3,
-                        recover_on_worker_loss BOOLEAN DEFAULT TRUE,
-                        parent_run_id VARCHAR(255),
-                        nesting_depth INT DEFAULT 0,
-                        continued_from_run_id VARCHAR(255),
-                        continued_to_run_id VARCHAR(255),
-                        INDEX idx_runs_status (status),
-                        INDEX idx_runs_workflow_name (workflow_name),
-                        INDEX idx_runs_created_at (created_at DESC),
-                        INDEX idx_runs_created_at_run_id (created_at DESC, run_id DESC),
-                        UNIQUE INDEX idx_runs_idempotency_key (idempotency_key),
-                        INDEX idx_runs_parent_run_id (parent_run_id),
-                        FOREIGN KEY (parent_run_id) REFERENCES workflow_runs(run_id)
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Events table (includes step_id column added in V2 migration)
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS events (
-                        event_id VARCHAR(255) PRIMARY KEY,
-                        run_id VARCHAR(255) NOT NULL,
-                        sequence INT NOT NULL,
-                        type VARCHAR(100) NOT NULL,
-                        timestamp DATETIME(6) NOT NULL,
-                        data LONGTEXT NOT NULL DEFAULT '{}',
-                        step_id VARCHAR(255),
-                        INDEX idx_events_run_id_sequence (run_id, sequence),
-                        INDEX idx_events_run_id_type (run_id, type),
-                        INDEX idx_events_run_id_step_id_type (run_id, step_id, type),
-                        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Steps table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS steps (
-                        step_id VARCHAR(255) PRIMARY KEY,
-                        run_id VARCHAR(255) NOT NULL,
-                        step_name VARCHAR(255) NOT NULL,
-                        status VARCHAR(50) NOT NULL,
-                        created_at DATETIME(6) NOT NULL,
-                        started_at DATETIME(6),
-                        completed_at DATETIME(6),
-                        input_args LONGTEXT NOT NULL DEFAULT '[]',
-                        input_kwargs LONGTEXT NOT NULL DEFAULT '{}',
-                        result LONGTEXT,
-                        error LONGTEXT,
-                        retry_count INT DEFAULT 0,
-                        INDEX idx_steps_run_id (run_id),
-                        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Hooks table (composite PK: run_id + hook_id since hook_id is only unique per run)
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS hooks (
-                        run_id VARCHAR(255) NOT NULL,
-                        hook_id VARCHAR(255) NOT NULL,
-                        token VARCHAR(255) UNIQUE NOT NULL,
-                        created_at DATETIME(6) NOT NULL,
-                        received_at DATETIME(6),
-                        expires_at DATETIME(6),
-                        status VARCHAR(50) NOT NULL,
-                        payload LONGTEXT,
-                        metadata LONGTEXT DEFAULT '{}',
-                        PRIMARY KEY (run_id, hook_id),
-                        UNIQUE INDEX idx_hooks_token (token),
-                        INDEX idx_hooks_run_id (run_id),
-                        INDEX idx_hooks_status (status),
-                        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Schedules table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS schedules (
-                        schedule_id VARCHAR(255) PRIMARY KEY,
-                        workflow_name VARCHAR(255) NOT NULL,
-                        spec LONGTEXT NOT NULL,
-                        spec_type VARCHAR(50) NOT NULL,
-                        timezone VARCHAR(100),
-                        input_args LONGTEXT NOT NULL DEFAULT '[]',
-                        input_kwargs LONGTEXT NOT NULL DEFAULT '{}',
-                        status VARCHAR(50) NOT NULL,
-                        overlap_policy VARCHAR(50) NOT NULL,
-                        next_run_time DATETIME(6),
-                        last_run_time DATETIME(6),
-                        running_run_ids LONGTEXT DEFAULT '[]',
-                        metadata LONGTEXT DEFAULT '{}',
-                        created_at DATETIME(6) NOT NULL,
-                        updated_at DATETIME(6) NOT NULL,
-                        paused_at DATETIME(6),
-                        deleted_at DATETIME(6),
-                        INDEX idx_schedules_status (status),
-                        INDEX idx_schedules_next_run_time (next_run_time),
-                        INDEX idx_schedules_workflow_name (workflow_name)
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Cancellation flags table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS cancellation_flags (
-                        run_id VARCHAR(255) PRIMARY KEY,
-                        created_at DATETIME(6) NOT NULL,
-                        FOREIGN KEY (run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Checkpoints table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS checkpoints (
-                        step_run_id VARCHAR(255) PRIMARY KEY,
-                        data LONGTEXT NOT NULL,
-                        created_at DATETIME(6) NOT NULL,
-                        updated_at DATETIME(6) NOT NULL
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Streams table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS streams (
-                        stream_id VARCHAR(255) PRIMARY KEY,
-                        status VARCHAR(50) NOT NULL DEFAULT 'active',
-                        created_at DATETIME(6) NOT NULL,
-                        metadata LONGTEXT DEFAULT '{}'
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Signals table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS signals (
-                        stream_run_id VARCHAR(255) NOT NULL,
-                        sequence INT NOT NULL,
-                        signal_id VARCHAR(255) NOT NULL,
-                        stream_id VARCHAR(255) NOT NULL,
-                        signal_type VARCHAR(255) NOT NULL,
-                        payload LONGTEXT NOT NULL DEFAULT '{}',
-                        published_at DATETIME(6) NOT NULL,
-                        source_run_id VARCHAR(255),
-                        metadata LONGTEXT DEFAULT '{}',
-                        PRIMARY KEY (stream_id, stream_run_id, sequence),
-                        UNIQUE INDEX idx_signals_signal_id (signal_id),
-                        /* stream_id is not FK-constrained — streams are code-defined */
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Stream subscriptions table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS stream_subscriptions (
-                        stream_id VARCHAR(255) NOT NULL,
-                        step_run_id VARCHAR(255) NOT NULL,
-                        signal_types LONGTEXT NOT NULL DEFAULT '[]',
-                        status VARCHAR(50) NOT NULL DEFAULT 'waiting',
-                        created_at DATETIME(6) NOT NULL,
-                        PRIMARY KEY (stream_id, step_run_id),
-                        INDEX idx_subscriptions_status (stream_id, status),
-                        /* stream_id is not FK-constrained — streams are code-defined */
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
-
-            # Signal acknowledgments table
-            await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS signal_acknowledgments (
-                        signal_id VARCHAR(255) NOT NULL,
-                        step_run_id VARCHAR(255) NOT NULL,
-                        acknowledged_at DATETIME(6) NOT NULL,
-                        PRIMARY KEY (signal_id, step_run_id)
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-                """)
 
     def _ensure_connected(self) -> aiomysql.Pool:
         """Ensure database pool is connected."""

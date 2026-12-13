@@ -182,6 +182,29 @@ storage = InMemoryStorageBackend()
 
 Do not disable ruff or mypy rules without a code comment explaining why.
 
+## Database Schema Changes
+
+**Every schema change ships as a new migration. Schema DDL lives nowhere else, and shipped migrations are never edited.**
+
+Workers decide whether to run any DDL by reading `schema_versions` alone (issue #813): when it is at the latest registered migration, `connect()` issues no DDL. A schema change that is not a migration never reaches an existing database, so the code makes migrations the only path:
+
+- **Migrations are the only place DDL lives.** Each SQL backend's `_initialize_schema()` just runs its `*MigrationRunner`. There is no inline `CREATE TABLE`/`CREATE INDEX` list in the backends.
+- **Fresh databases use a baseline migration.** A migration registered with `baseline=True` (v8 today) creates the complete schema as of its version. A fresh database applies the latest baseline and records every earlier version as applied, instead of replaying history. An existing database applies it like any other migration: it only creates what is missing. On Postgres and Citus it checks the catalog first, so a complete database gets no DDL at all.
+- **Adding a table, column, index, constraint or Citus distribution:**
+  1. Register `Migration(version=N+1, description=..., up_sql="SELECT 1")` in `pyworkflow/storage/migrations/base.py`.
+  2. In each runner (Postgres, Citus, SQLite, MySQL), add a method `_v<N+1>_<what>()` with the DDL and dispatch to it from `apply_migration` (`elif migration.version == N+1:`). Keep the DDL idempotent (`IF NOT EXISTS`); on Citus use top-level statements so they propagate to shards.
+  3. That's all: fresh databases run the baseline and then your migration.
+- **Never edit or remove a shipped migration**: its `Migration(...)`, its `apply_migration` branch, or its `_v<N>_*` methods. That includes the baseline. Fix a shipped migration with a new one. If the chain of migrations on top of a baseline gets long, add a new baseline migration that creates the whole current schema.
+
+CI enforces all of this: `scripts/check_schema_migrations.py` runs in the Lint job on every PR. It fails when:
+
+- schema DDL appears anywhere in `pyworkflow/` outside a `*MigrationRunner` class or a `Migration(up_sql=...)` definition (Cassandra, which has no migration framework yet, is the one listed exception);
+- a shipped migration's code changed or was removed;
+- other runner code that contains DDL (such as `ensure_schema_versions_table`) changed without a new migration;
+- migration code exists for a version that has no registered `Migration`.
+
+Comments, docstrings, log lines and formatting don't count as changes. Run it locally with `python scripts/check_schema_migrations.py --base origin/main`.
+
 ## Git Workflow
 
 ### Branch Naming

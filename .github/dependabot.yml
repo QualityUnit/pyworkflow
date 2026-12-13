@@ -5,10 +5,15 @@
 
 version: 2
 updates:
+  # Actions are pinned to full commit SHAs with a "# vX.Y.Z" comment; Dependabot
+  # updates both. The cooldown skips releases younger than a week (it does not
+  # delay security updates).
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 25
     labels:
       - "type:dependencies"
@@ -32,6 +37,23 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 25
+    labels:
+      - "type:dependencies"
+    assignees:
+      - "yasha-dev1"
+    reviewers:
+      - "yasha-dev1"
+  # Hash-pinned tools used by the release build and the dependency audit workflow.
+  - package-ecosystem: pip
+    directory: "/.github/requirements"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      ci-tools:
+        patterns:
+          - "*"
     labels:
       - "type:dependencies"
     assignees:

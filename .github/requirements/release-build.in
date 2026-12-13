@@ -1,0 +1,10 @@
+# Tools for the release workflow's build job (.github/workflows/release.yml).
+# setuptools and wheel satisfy [build-system].requires in pyproject.toml, so the
+# job builds with --no-isolation from these hash-pinned versions only.
+# Regenerate release-build.txt after changing this file:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes \
+#     .github/requirements/release-build.in -o .github/requirements/release-build.txt
+build
+setuptools>=68.0
+twine
+wheel

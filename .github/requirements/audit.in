@@ -1,0 +1,5 @@
+# pip-audit for the dependency audit workflow (.github/workflows/dependency-audit.yml).
+# Regenerate audit.txt after changing this file:
+#   uv pip compile --universal --python-version 3.11 --generate-hashes \
+#     .github/requirements/audit.in -o .github/requirements/audit.txt
+pip-audit

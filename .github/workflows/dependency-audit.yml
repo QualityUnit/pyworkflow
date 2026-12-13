@@ -1,0 +1,87 @@
+name: Dependency Audit
+
+# Checks every package version pinned in poetry.lock (all extras and dev tools),
+# and the hash-pinned CI tool files, against known vulnerability advisories.
+# Runs on every PR and push to main, and weekly so that new advisories against
+# unchanged pins are reported too.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    name: pip-audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install pip-audit
+        run: |
+          python -m venv "${RUNNER_TEMP}/pip-audit"
+          "${RUNNER_TEMP}/pip-audit/bin/python" -m pip install --require-hashes \
+            -r .github/requirements/audit.txt
+          echo "${RUNNER_TEMP}/pip-audit/bin" >> "${GITHUB_PATH}"
+
+      # pip-audit does not read poetry.lock, so write its pins as requirements files.
+      # A package can be locked at two versions (for different Python versions), and
+      # pip-audit refuses duplicate names in one file, so each extra version of a
+      # name goes into another file.
+      - name: List locked versions
+        run: |
+          mkdir -p "${RUNNER_TEMP}/locked"
+          python - poetry.lock "${RUNNER_TEMP}/locked" <<'EOF'
+          import collections
+          import pathlib
+          import sys
+          import tomllib
+
+          lock = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
+          versions = collections.defaultdict(list)
+          for package in lock["package"]:
+              versions[package["name"]].append(package["version"])
+          for i in range(max(len(v) for v in versions.values())):
+              lines = [f"{name}=={vs[i]}\n" for name, vs in sorted(versions.items()) if i < len(vs)]
+              pathlib.Path(sys.argv[2], f"locked-{i}.txt").write_text("".join(lines))
+              print(f"locked-{i}.txt: {len(lines)} packages")
+          EOF
+
+      - name: Audit poetry.lock
+        run: |
+          status=0
+          for requirements in "${RUNNER_TEMP}"/locked/locked-*.txt; do
+            echo "::group::${requirements##*/}"
+            pip-audit --disable-pip --no-deps --progress-spinner off -r "${requirements}" || status=1
+            echo "::endgroup::"
+          done
+          exit "${status}"
+
+      - name: Audit CI tool pins
+        if: success() || failure()
+        run: |
+          status=0
+          for requirements in .github/requirements/*.txt; do
+            echo "::group::${requirements}"
+            pip-audit --disable-pip --require-hashes --progress-spinner off -r "${requirements}" || status=1
+            echo "::endgroup::"
+          done
+          exit "${status}"

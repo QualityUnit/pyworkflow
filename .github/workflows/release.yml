@@ -12,9 +12,16 @@ on:
         type: boolean
         default: false
 
+# Least privilege: only the two publish jobs get an OIDC token (PyPI trusted
+# publishing). Build and test jobs install third-party packages and never hold it.
 permissions:
   contents: read
-  id-token: write  # REQUIRED for PyPI trusted publishing (OIDC)
+
+# Version strings accepted from pyproject.toml and from the tag (a PEP 440 subset).
+# They are checked before use, and always reach shell steps through env:, never
+# through expressions inside run:.
+env:
+  VERSION_PATTERN: '^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$'
 
 jobs:
   verify-version:
@@ -24,41 +31,73 @@ jobs:
       version: ${{ steps.get-version.outputs.version }}
       tag-version: ${{ steps.get-tag.outputs.version }}
     steps:
+      # A manual run can be started from any branch. Production publishing is
+      # only allowed from main or a release tag; publish-to-pypi checks this too.
+      - name: Check ref for manual production publish
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "${REF}" in
+            refs/heads/main | refs/tags/v*)
+              echo "Manual production publish from ${REF}"
+              ;;
+            *)
+              echo "::error::publish_to_pypi=true is only allowed from main or a v* tag, not ${REF}"
+              exit 1
+              ;;
+          esac
+
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Get version from pyproject.toml
         id: get-version
         run: |
           VERSION=$(grep '^version = ' pyproject.toml | sed 's/version = "\(.*\)"/\1/')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Package version: $VERSION"
+          if ! [[ "${VERSION}" =~ ${VERSION_PATTERN} ]]; then
+            echo "::error::pyproject.toml version is not a plain release version: '${VERSION}'"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Package version: ${VERSION}"
 
       - name: Get version from tag
         id: get-tag
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          TAG_VERSION=${GITHUB_REF#refs/tags/v}
-          echo "version=$TAG_VERSION" >> $GITHUB_OUTPUT
-          echo "Tag version: $TAG_VERSION"
+          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+          if ! [[ "${TAG_VERSION}" =~ ${VERSION_PATTERN} ]]; then
+            echo "::error::Tag is not a plain release version: '${GITHUB_REF}'"
+            exit 1
+          fi
+          echo "version=${TAG_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Tag version: ${TAG_VERSION}"
 
       - name: Verify version match
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERSION: ${{ steps.get-version.outputs.version }}
+          TAG_VERSION: ${{ steps.get-tag.outputs.version }}
         run: |
-          if [ "${{ steps.get-version.outputs.version }}" != "${{ steps.get-tag.outputs.version }}" ]; then
-            echo "::error::Version mismatch! pyproject.toml=${{ steps.get-version.outputs.version }}, tag=${{ steps.get-tag.outputs.version }}"
+          if [ "${VERSION}" != "${TAG_VERSION}" ]; then
+            echo "::error::Version mismatch! pyproject.toml=${VERSION}, tag=${TAG_VERSION}"
             exit 1
           fi
-          echo "✅ Version match confirmed: ${{ steps.get-version.outputs.version }}"
+          echo "✅ Version match confirmed: ${VERSION}"
 
       - name: Verify version in __init__.py
+        env:
+          VERSION: ${{ steps.get-version.outputs.version }}
         run: |
           INIT_VERSION=$(grep '^__version__ = ' pyworkflow/__init__.py | sed 's/__version__ = "\(.*\)"/\1/')
-          if [ "${{ steps.get-version.outputs.version }}" != "$INIT_VERSION" ]; then
-            echo "::error::Version mismatch! pyproject.toml=${{ steps.get-version.outputs.version }}, __init__.py=$INIT_VERSION"
+          if [ "${VERSION}" != "${INIT_VERSION}" ]; then
+            echo "::error::Version mismatch! pyproject.toml=${VERSION}, __init__.py=${INIT_VERSION}"
             exit 1
           fi
-          echo "✅ __init__.py version matches: $INIT_VERSION"
+          echo "✅ __init__.py version matches: ${INIT_VERSION}"
 
   build:
     name: Build Distribution
@@ -66,31 +105,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
+      # build, twine and the build backend (setuptools, wheel) come only from this
+      # hash-pinned file, so nothing in the build is resolved fresh from PyPI.
       - name: Install build dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install build twine
+          python -m venv "${RUNNER_TEMP}/build-venv"
+          "${RUNNER_TEMP}/build-venv/bin/python" -m pip install --require-hashes \
+            -r .github/requirements/release-build.txt
+          echo "${RUNNER_TEMP}/build-venv/bin" >> "${GITHUB_PATH}"
 
       - name: Clean old build artifacts
         run: |
-          rm -rf dist/ build/ *.egg-info pyworkflow.egg-info
+          rm -rf dist/ build/ ./*.egg-info
 
+      # --no-isolation builds with the pinned setuptools and wheel installed above
+      # instead of downloading the build backend into a fresh isolated environment.
       - name: Build package
         run: |
-          python -m build
+          python -m build --no-isolation
           echo "📦 Build complete"
           ls -lh dist/
 
       - name: Verify build
         run: |
-          twine check dist/*
+          twine check ./dist/*
           echo "✅ Package validation passed"
 
       - name: Display package info
@@ -99,7 +146,7 @@ jobs:
           unzip -l dist/*.whl | head -20
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-package-distributions
           path: dist/
@@ -116,12 +163,12 @@ jobs:
     # the source tree instead of the installed wheel this job is meant to test.
     steps:
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-package-distributions
           path: dist/
@@ -198,15 +245,17 @@ jobs:
           --health-retries 5
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-package-distributions
           path: dist/
@@ -230,18 +279,21 @@ jobs:
     name: Publish to TestPyPI
     needs: [verify-version, build, test, run-full-tests]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # PyPI trusted publishing (OIDC) and attestations
     environment:
       name: testpypi
       url: https://test.pypi.org/project/pyworkflow-engine/
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-package-distributions
           path: dist/
 
       - name: Publish to TestPyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
@@ -263,12 +315,12 @@ jobs:
       PIP_CONFIG_FILE: /dev/null
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-package-distributions
           path: dist/
@@ -321,23 +373,28 @@ jobs:
   publish-to-pypi:
     name: Publish to Production PyPI
     needs: [verify-version, build, test, run-full-tests, publish-to-testpypi]
-    # Only publish to production PyPI on tag push or manual workflow with approval
+    # Only publish to production PyPI on tag push, or on a manual run from main or
+    # a v* tag (verify-version also fails a manual run from any other ref).
     if: |
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi == true)
+      (github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi == true &&
+        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # PyPI trusted publishing (OIDC) and attestations
     environment:
       name: pypi
       url: https://pypi.org/project/pyworkflow-engine/
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-package-distributions
           path: dist/
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           print-hash: true
 
@@ -347,40 +404,58 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write  # create the release and upload the distributions
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-package-distributions
           path: dist/
 
       - name: Generate release notes
         id: release-notes
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
-          VERSION=${{ needs.verify-version.outputs.version }}
-          echo "## PyWorkflow v${VERSION}" > release-notes.md
-          echo "" >> release-notes.md
-          echo "### Installation" >> release-notes.md
-          echo '```bash' >> release-notes.md
-          echo "pip install pyworkflow-engine==${VERSION}" >> release-notes.md
-          echo '```' >> release-notes.md
-          echo "" >> release-notes.md
-          echo "### What's Changed" >> release-notes.md
-          git log $(git describe --tags --abbrev=0 HEAD^)..HEAD --pretty=format:"- %s (%h)" >> release-notes.md || echo "- Initial release" >> release-notes.md
-          echo "" >> release-notes.md
-          echo "" >> release-notes.md
-          echo "**Full Changelog**: https://github.com/QualityUnit/pyworkflow/commits/v${VERSION}" >> release-notes.md
+          {
+            echo "## PyWorkflow v${VERSION}"
+            echo ""
+            echo "### Installation"
+            echo '```bash'
+            echo "pip install pyworkflow-engine==${VERSION}"
+            echo '```'
+            echo ""
+            echo "### What's Changed"
+            git log "$(git describe --tags --abbrev=0 HEAD^)..HEAD" --pretty=format:"- %s (%h)" || echo "- Initial release"
+            echo ""
+            echo ""
+            echo "**Full Changelog**: https://github.com/QualityUnit/pyworkflow/commits/v${VERSION}"
+          } > release-notes.md
 
+      # Uses the gh CLI preinstalled on the runner, so no third-party action runs
+      # with this job's contents: write token.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          files: dist/*
-          body_path: release-notes.md
-          draft: false
-          prerelease: ${{ contains(needs.verify-version.outputs.version, 'a') || contains(needs.verify-version.outputs.version, 'b') || contains(needs.verify-version.outputs.version, 'rc') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          prerelease=()
+          if [[ "${VERSION}" =~ (a|b|rc)[0-9]+ ]]; then
+            prerelease=(--prerelease)
+          fi
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            # Re-run of this job: refresh the notes and assets of the existing release.
+            gh release edit "${TAG}" --notes-file release-notes.md "${prerelease[@]}"
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* --title "${TAG}" --notes-file release-notes.md \
+              --verify-tag "${prerelease[@]}"
+          fi

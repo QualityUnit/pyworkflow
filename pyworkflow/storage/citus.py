@@ -40,9 +40,8 @@ class CitusMigrationRunner(PostgresMigrationRunner):
         """Apply a migration with Citus-specific handling."""
         from datetime import UTC, datetime
 
-        logger.info(
-            f"CITUS_MIGRATION: opening transaction for v{migration.version}",
-            version=migration.version,
+        logger.bind(version=migration.version).info(
+            f"CITUS_MIGRATION: opening transaction for v{migration.version}"
         )
         async with self._pool.acquire() as conn, conn.transaction():
             if migration.version == 2:

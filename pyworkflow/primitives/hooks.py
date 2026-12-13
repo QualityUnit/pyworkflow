@@ -90,10 +90,8 @@ async def hook(
         else:
             timeout_seconds = int(timeout)
 
-    logger.debug(
-        f"Hook '{name}' via {ctx.__class__.__name__}",
-        run_id=ctx.run_id,
-        workflow_name=ctx.workflow_name,
+    logger.bind(run_id=ctx.run_id, workflow_name=ctx.workflow_name).debug(
+        f"Hook '{name}' via {ctx.__class__.__name__}"
     )
 
     # Call the context's hook method

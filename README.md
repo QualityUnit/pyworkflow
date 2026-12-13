@@ -480,6 +480,11 @@ configure_logging(
 # - step_name: Name of the step
 ```
 
+Tracebacks are logged without local variable values, because those values can
+hold secrets such as database passwords. For local debugging only, pass
+`configure_logging(diagnose=True)` or set `PYWORKFLOW_LOG_DIAGNOSE=1` to turn on
+loguru's variable annotations.
+
 ---
 
 ## Testing

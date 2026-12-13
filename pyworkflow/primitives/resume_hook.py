@@ -222,7 +222,7 @@ async def _authenticate_hook_token(
                 matched = True
         if matched:
             return run_id, hook_id, events
-        logger.warning(f"Hook token rejected for {redacted}: secret does not match", **log_ctx)
+        logger.bind(**log_ctx).warning(f"Hook token rejected for {redacted}: secret does not match")
         raise HookNotFoundError(redacted)
 
     if secret is not None:
@@ -232,37 +232,34 @@ async def _authenticate_hook_token(
         legacy_hook_id = f"{hook_id}{HOOK_TOKEN_SEPARATOR}{secret}"
         created = _hook_created_events(events, legacy_hook_id)
         if not created:
-            logger.warning(f"Hook not found: {redacted}", **log_ctx)
+            logger.bind(**log_ctx).warning(f"Hook not found: {redacted}")
             raise HookNotFoundError(redacted)
         hook_id = legacy_hook_id
 
     if not created:
-        logger.warning(f"Hook not found: {redacted}", **log_ctx)
+        logger.bind(**log_ctx).warning(f"Hook not found: {redacted}")
         raise HookNotFoundError(redacted)
 
     # Token without a secret: only hooks created before the hardening can
     # accept it, and only when the operator has opted in. If any creation
     # record of this hook carries a digest, the hook always needs its secret.
     if any(e.data.get("token_hash") for e in created):
-        logger.warning(
-            f"Hook token rejected for {redacted}: the hook requires a token with a secret",
-            **log_ctx,
+        logger.bind(**log_ctx).warning(
+            f"Hook token rejected for {redacted}: the hook requires a token with a secret"
         )
         raise HookNotFoundError(redacted)
 
     if not _legacy_tokens_allowed():
-        logger.warning(
+        logger.bind(**log_ctx).warning(
             f"Legacy hook token rejected for {redacted}. The hook was created before hook tokens "
             "carried a secret. To resume such hooks during an upgrade, set "
             "allow_legacy_hook_tokens=True (PYWORKFLOW_ALLOW_LEGACY_HOOK_TOKENS=true), "
-            "or resume it with resume_hook_by_id() or `pyworkflow hooks resume`.",
-            **log_ctx,
+            "or resume it with resume_hook_by_id() or `pyworkflow hooks resume`."
         )
         raise HookNotFoundError(redacted)
 
-    logger.warning(
-        f"Accepted legacy hook token for {redacted} (allow_legacy_hook_tokens is enabled)",
-        **log_ctx,
+    logger.bind(**log_ctx).warning(
+        f"Accepted legacy hook token for {redacted} (allow_legacy_hook_tokens is enabled)"
     )
     return run_id, hook_id, events
 
@@ -458,8 +455,8 @@ async def _deliver_hook_payload(
     # Check if hook was created
     if hook_created_event is None:
         ref = _redact(run_id, hook_id)
-        logger.warning(
-            f"Hook not found: {ref}", run_id=_safe_part(run_id), hook_id=_safe_part(hook_id)
+        logger.bind(run_id=_safe_part(run_id), hook_id=_safe_part(hook_id)).warning(
+            f"Hook not found: {ref}"
         )
         raise HookNotFoundError(ref)
 
@@ -476,11 +473,7 @@ async def _deliver_hook_payload(
             logger.warning(f"Hook expired: {hook_id}")
             raise HookExpiredError(hook_id)
 
-    logger.info(
-        f"Resuming hook: {hook_id}",
-        run_id=run_id,
-        hook_id=hook_id,
-    )
+    logger.bind(run_id=run_id, hook_id=hook_id).info(f"Resuming hook: {hook_id}")
 
     # Record HOOK_RECEIVED event (this is the idempotency marker and payload store)
     from pyworkflow.engine.events import create_hook_received_event
@@ -514,10 +507,8 @@ async def _deliver_hook_payload(
     try:
         await runtime.schedule_resume(run_id, storage, triggered_by_hook_id=hook_id)
     except Exception as e:
-        logger.warning(
-            f"Failed to schedule workflow resumption: {e}",
-            run_id=run_id,
-            hook_id=hook_id,
+        logger.bind(run_id=run_id, hook_id=hook_id).warning(
+            f"Failed to schedule workflow resumption: {e}"
         )
 
     return ResumeResult(

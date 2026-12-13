@@ -36,10 +36,8 @@ class EventReplayer:
             logger.debug(f"No events to replay for run {ctx.run_id}")
             return
 
-        logger.debug(
-            f"Replaying {len(events)} events for run {ctx.run_id}",
-            run_id=ctx.run_id,
-            workflow_name=ctx.workflow_name,
+        logger.bind(run_id=ctx.run_id, workflow_name=ctx.workflow_name).debug(
+            f"Replaying {len(events)} events for run {ctx.run_id}"
         )
 
         ctx.is_replaying = True
@@ -50,12 +48,11 @@ class EventReplayer:
 
         ctx.is_replaying = False
 
-        logger.debug(
+        logger.bind(run_id=ctx.run_id).debug(
             f"Replay complete: {len(ctx.step_results)} steps, "
             f"{len(ctx.hook_results)} hooks, "
             f"{len(ctx.pending_sleeps)} pending sleeps, "
-            f"{len(ctx.retry_state)} pending retries",
-            run_id=ctx.run_id,
+            f"{len(ctx.retry_state)} pending retries"
         )
 
     async def _apply_event(self, ctx: LocalContext, event: Event) -> None:
@@ -116,11 +113,7 @@ class EventReplayer:
             # Deserialize the result before caching
             result = deserialize(result_json)
             ctx.cache_step_result(step_id, result)
-            logger.debug(
-                f"Cached step result: {step_id}",
-                run_id=ctx.run_id,
-                step_id=step_id,
-            )
+            logger.bind(run_id=ctx.run_id, step_id=step_id).debug(f"Cached step result: {step_id}")
 
     async def _apply_sleep_started(self, ctx: LocalContext, event: Event) -> None:
         """Apply sleep_started event - mark sleep as pending."""
@@ -133,11 +126,8 @@ class EventReplayer:
             # Parse resume_at from ISO format
             resume_at = datetime.fromisoformat(resume_at_str)
             ctx.add_pending_sleep(sleep_id, resume_at)
-            logger.debug(
-                f"Sleep pending: {sleep_id}",
-                run_id=ctx.run_id,
-                sleep_id=sleep_id,
-                resume_at=resume_at_str,
+            logger.bind(run_id=ctx.run_id, sleep_id=sleep_id, resume_at=resume_at_str).debug(
+                f"Sleep pending: {sleep_id}"
             )
 
     async def _apply_sleep_completed(self, ctx: LocalContext, event: Event) -> None:
@@ -146,11 +136,7 @@ class EventReplayer:
 
         if sleep_id:
             ctx.mark_sleep_completed(sleep_id)
-            logger.debug(
-                f"Sleep completed: {sleep_id}",
-                run_id=ctx.run_id,
-                sleep_id=sleep_id,
-            )
+            logger.bind(run_id=ctx.run_id, sleep_id=sleep_id).debug(f"Sleep completed: {sleep_id}")
 
     async def _apply_hook_created(self, ctx: LocalContext, event: Event) -> None:
         """Apply hook_created event - mark hook as pending."""
@@ -158,11 +144,7 @@ class EventReplayer:
 
         if hook_id:
             ctx.add_pending_hook(hook_id, event.data)
-            logger.debug(
-                f"Hook pending: {hook_id}",
-                run_id=ctx.run_id,
-                hook_id=hook_id,
-            )
+            logger.bind(run_id=ctx.run_id, hook_id=hook_id).debug(f"Hook pending: {hook_id}")
 
     async def _apply_hook_received(self, ctx: LocalContext, event: Event) -> None:
         """Apply hook_received event - cache the payload."""
@@ -171,11 +153,7 @@ class EventReplayer:
 
         if hook_id:
             ctx.cache_hook_result(hook_id, payload)
-            logger.debug(
-                f"Cached hook result: {hook_id}",
-                run_id=ctx.run_id,
-                hook_id=hook_id,
-            )
+            logger.bind(run_id=ctx.run_id, hook_id=hook_id).debug(f"Cached hook result: {hook_id}")
 
     async def _apply_hook_processed(self, ctx: LocalContext, event: Event) -> None:
         """Apply hook_processed event - cache the on_received callback result."""
@@ -187,10 +165,8 @@ class EventReplayer:
         if hook_id:
             result = deserialize(result_json or "null")
             ctx.cache_hook_processed_result(hook_id, result)
-            logger.debug(
-                f"Cached hook processed result: {hook_id}",
-                run_id=ctx.run_id,
-                hook_id=hook_id,
+            logger.bind(run_id=ctx.run_id, hook_id=hook_id).debug(
+                f"Cached hook processed result: {hook_id}"
             )
 
     async def _apply_hook_expired(self, ctx: LocalContext, event: Event) -> None:
@@ -199,11 +175,7 @@ class EventReplayer:
 
         if hook_id:
             ctx.pending_hooks.pop(hook_id, None)
-            logger.debug(
-                f"Hook expired: {hook_id}",
-                run_id=ctx.run_id,
-                hook_id=hook_id,
-            )
+            logger.bind(run_id=ctx.run_id, hook_id=hook_id).debug(f"Hook expired: {hook_id}")
 
     async def _apply_step_retrying(self, ctx: LocalContext, event: Event) -> None:
         """Apply step_retrying event - restore retry state for resumption."""
@@ -231,13 +203,12 @@ class EventReplayer:
                 last_error=last_error,
             )
 
-            logger.debug(
-                f"Retry pending: {step_id}",
+            logger.bind(
                 run_id=ctx.run_id,
                 step_id=step_id,
                 next_attempt=next_attempt,
                 resume_at=resume_at_str,
-            )
+            ).debug(f"Retry pending: {step_id}")
 
     async def _apply_workflow_interrupted(self, ctx: LocalContext, event: Event) -> None:
         """
@@ -251,13 +222,12 @@ class EventReplayer:
         recovery_attempt = event.data.get("recovery_attempt", 0)
         last_event_sequence = event.data.get("last_event_sequence")
 
-        logger.info(
-            f"Workflow was interrupted: {reason}",
+        logger.bind(
             run_id=ctx.run_id,
             reason=reason,
             recovery_attempt=recovery_attempt,
             last_event_sequence=last_event_sequence,
-        )
+        ).info(f"Workflow was interrupted: {reason}")
 
     async def _apply_signal_wait_started(self, ctx: LocalContext, event: Event) -> None:
         """Apply signal_wait_started event - mark stream step as waiting for signals."""
@@ -274,10 +244,8 @@ class EventReplayer:
                 "signal_types": signal_types,
                 "wait_sequence": wait_sequence,
             }
-            logger.debug(
-                f"Signal wait pending: {stream_id} (seq {wait_sequence})",
-                run_id=ctx.run_id,
-                stream_id=stream_id,
+            logger.bind(run_id=ctx.run_id, stream_id=stream_id).debug(
+                f"Signal wait pending: {stream_id} (seq {wait_sequence})"
             )
 
     async def _apply_signal_received(self, ctx: LocalContext, event: Event) -> None:
@@ -296,10 +264,8 @@ class EventReplayer:
                 "signal_type": signal_type,
                 "payload": payload,
             }
-            logger.debug(
-                f"Signal received: {signal_id} ({signal_type})",
-                run_id=ctx.run_id,
-                signal_id=signal_id,
+            logger.bind(run_id=ctx.run_id, signal_id=signal_id).debug(
+                f"Signal received: {signal_id} ({signal_type})"
             )
 
     async def _apply_cancellation_requested(self, ctx: LocalContext, event: Event) -> None:

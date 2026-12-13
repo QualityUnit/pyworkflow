@@ -155,11 +155,10 @@ async def create_schedule(
 
     await storage.create_schedule(schedule)
 
-    logger.info(
-        f"Created schedule: {schedule_id}",
+    logger.bind(
         workflow_name=workflow_name,
         next_run_time=next_run_time.isoformat() if next_run_time else None,
-    )
+    ).info(f"Created schedule: {schedule_id}")
 
     return schedule
 
@@ -354,10 +353,9 @@ async def resume_schedule(
     schedule.next_run_time = calculate_next_run_time(schedule.spec)
     await storage.update_schedule(schedule)
 
-    logger.info(
-        f"Resumed schedule: {schedule_id}",
-        next_run_time=schedule.next_run_time.isoformat() if schedule.next_run_time else None,
-    )
+    logger.bind(
+        next_run_time=schedule.next_run_time.isoformat() if schedule.next_run_time else None
+    ).info(f"Resumed schedule: {schedule_id}")
     return schedule
 
 
@@ -452,7 +450,7 @@ async def trigger_schedule(
     schedule.next_run_time = calculate_next_run_time(schedule.spec, last_run=now, now=now)
     await storage.update_schedule(schedule)
 
-    logger.info(f"Manually triggered schedule: {schedule_id}", run_id=run_id)
+    logger.bind(run_id=run_id).info(f"Manually triggered schedule: {schedule_id}")
     return run_id
 
 
@@ -541,16 +539,12 @@ async def backfill_schedule(
                 **kwargs,
             )
             run_ids.append(run_id)
-            logger.debug(
-                f"Backfill run started for {schedule_id}",
-                run_id=run_id,
-                scheduled_time=scheduled_time.isoformat(),
+            logger.bind(run_id=run_id, scheduled_time=scheduled_time.isoformat()).debug(
+                f"Backfill run started for {schedule_id}"
             )
         except Exception as e:
-            logger.error(
-                f"Failed to start backfill run for {schedule_id}",
-                scheduled_time=scheduled_time.isoformat(),
-                error=str(e),
+            logger.bind(scheduled_time=scheduled_time.isoformat(), error=str(e)).error(
+                f"Failed to start backfill run for {schedule_id}"
             )
 
     # Record backfill completed event
@@ -562,11 +556,8 @@ async def backfill_schedule(
     )
     await storage.record_event(completed_event)
 
-    logger.info(
-        f"Completed backfill for schedule: {schedule_id}",
-        count=len(run_ids),
-        start_time=start_time.isoformat(),
-        end_time=end_time.isoformat(),
-    )
+    logger.bind(
+        count=len(run_ids), start_time=start_time.isoformat(), end_time=end_time.isoformat()
+    ).info(f"Completed backfill for schedule: {schedule_id}")
 
     return run_ids

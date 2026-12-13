@@ -14,6 +14,7 @@ from typing import Any
 from loguru import logger
 from pydantic import ValidationError
 
+from pyworkflow.core.validation import describe_validation_error
 from pyworkflow.streams.registry import get_steps_for_stream, list_stream_steps
 from pyworkflow.streams.scope import normalize_stream_run_id, same_scope
 from pyworkflow.streams.signal import Signal
@@ -90,7 +91,10 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
         # step transitions back to "waiting".  Use DEBUG to avoid noisy
         # warnings for this expected scenario.
         has_running = any(s.get("status") == "running" for s in all_subs)
-        log_fn = logger.debug if has_running else logger.warning
+        bound = logger.bind(
+            stream_id=signal.stream_id, signal_type=signal.signal_type, stream_run_id=scope
+        )
+        log_fn = bound.debug if has_running else bound.warning
         log_fn(
             f"No waiting steps for {signal.signal_type} on {signal.stream_id} "
             f"(stream_run_id={scope})"
@@ -100,10 +104,7 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
                 "pass stream_run_id=... or broadcast=True to reach stream runs"
                 if scope is None and not has_running
                 else ""
-            ),
-            stream_id=signal.stream_id,
-            signal_type=signal.signal_type,
-            stream_run_id=scope,
+            )
         )
         return
 
@@ -126,10 +127,8 @@ async def dispatch_signal(signal: Signal, storage: Any) -> None:
         try:
             await _dispatch_to_step(signal, step_run_id, storage, owner_run_id=owner_run_id)
         except Exception as e:
-            logger.error(
-                f"Error dispatching signal to step {step_run_id}: {e}",
-                signal_id=signal.signal_id,
-                step_run_id=step_run_id,
+            logger.bind(signal_id=signal.signal_id, step_run_id=step_run_id).error(
+                f"Error dispatching signal to step {step_run_id}: {e}"
             )
 
     # After all step dispatches for this signal, check if the stream
@@ -289,12 +288,14 @@ async def _dispatch_to_step(
     step_meta = _find_step_metadata_for_run(step_run_id, signal.stream_id)
 
     if step_meta is None:
-        logger.warning(
-            f"No registered stream step found for run {step_run_id}",
-            step_run_id=step_run_id,
-        )
-        # Still acknowledge the signal even without metadata
-        await storage.acknowledge_signal(signal.signal_id, step_run_id)
+        # Still acknowledge the signal even without metadata -- even if
+        # logging fails, or the signal would be redelivered forever.
+        try:
+            logger.bind(step_run_id=step_run_id).warning(
+                f"No registered stream step found for run {step_run_id}"
+            )
+        finally:
+            await storage.acknowledge_signal(signal.signal_id, step_run_id)
         return
 
     # Validate payload against schema if defined
@@ -315,12 +316,15 @@ async def _dispatch_to_step(
                 metadata=signal.metadata,
             )
         except ValidationError as e:
-            logger.error(
-                f"Signal payload validation failed for {signal.signal_type}: {e}",
-                signal_id=signal.signal_id,
-                signal_type=signal.signal_type,
-            )
-            await storage.acknowledge_signal(signal.signal_id, step_run_id)
+            # An invalid payload never becomes valid: acknowledge it even if
+            # logging fails, or the signal would be redelivered forever.
+            try:
+                logger.bind(signal_id=signal.signal_id, signal_type=signal.signal_type).error(
+                    f"Signal payload validation failed for {signal.signal_type}: "
+                    f"{describe_validation_error(e)}"
+                )
+            finally:
+                await storage.acknowledge_signal(signal.signal_id, step_run_id)
             return
 
     # Create StreamStepContext for the callback
@@ -367,14 +371,11 @@ async def _dispatch_to_step(
         )
     )
     # Invoke the on_signal callback
+    callback_error: Exception | None = None
     try:
         await step_meta.on_signal(validated_signal, ctx)
     except Exception as e:
-        logger.error(
-            f"on_signal callback error for step {step_run_id}: {e}",
-            signal_id=signal.signal_id,
-            step_run_id=step_run_id,
-        )
+        callback_error = e
     finally:
         with contextlib.suppress(Exception):
             reset_context(wf_ctx_token)
@@ -383,8 +384,14 @@ async def _dispatch_to_step(
         with contextlib.suppress(Exception):
             reset_stream_step_context(step_ctx_tokens)
 
-    # Acknowledge signal
+    # Acknowledge signal -- before logging a callback error, so a failing log
+    # call can never leave the signal pending to be redelivered forever.
     await storage.acknowledge_signal(signal.signal_id, step_run_id)
+
+    if callback_error is not None:
+        logger.bind(signal_id=signal.signal_id, step_run_id=step_run_id).error(
+            f"on_signal callback error for step {step_run_id}: {callback_error}"
+        )
 
     # Record SIGNAL_RECEIVED event
     try:
@@ -454,10 +461,8 @@ async def _resume_step(
         set_stream_step_context,
     )
 
-    logger.info(
-        f"Executing stream step {step_run_id}",
-        step_run_id=step_run_id,
-        signal_type=signal.signal_type,
+    logger.bind(step_run_id=step_run_id, signal_type=signal.signal_type).info(
+        f"Executing stream step {step_run_id}"
     )
 
     # Update subscription status to running (notify runtime waiter)
@@ -472,9 +477,8 @@ async def _resume_step(
     # Find the step's lifecycle function from the registry
     step_meta = _find_step_metadata_for_run(step_run_id, signal.stream_id)
     if step_meta is None:
-        logger.warning(
-            f"No registered stream step found for run {step_run_id}, cannot execute",
-            step_run_id=step_run_id,
+        logger.bind(step_run_id=step_run_id).warning(
+            f"No registered stream step found for run {step_run_id}, cannot execute"
         )
         return
 
@@ -514,10 +518,8 @@ async def _resume_step(
         await step_meta.func()
         post_state = _post_return_state.get()
     except Exception as e:
-        logger.error(
-            f"Stream step lifecycle error for {step_run_id}: {e}",
-            step_run_id=step_run_id,
-            exc_info=True,
+        logger.bind(step_run_id=step_run_id, exc_info=True).error(
+            f"Stream step lifecycle error for {step_run_id}: {e}"
         )
     finally:
         with contextlib.suppress(Exception):
@@ -612,10 +614,8 @@ async def _cancel_step(
     storage: Any,
 ) -> None:
     """Cancel a stream step."""
-    logger.info(
-        f"Cancelling stream step {step_run_id}",
-        step_run_id=step_run_id,
-        reason=reason,
+    logger.bind(step_run_id=step_run_id, reason=reason).info(
+        f"Cancelling stream step {step_run_id}"
     )
 
     try:
@@ -634,7 +634,7 @@ async def _cancel_step(
         # Update run status
         await storage.update_run_status(step_run_id, RunStatus.CANCELLED)
     except Exception as e:
-        logger.error(f"Error cancelling stream step: {e}", step_run_id=step_run_id)
+        logger.bind(step_run_id=step_run_id).error(f"Error cancelling stream step: {e}")
 
 
 async def _ensure_subscriptions_from_registry(
@@ -679,15 +679,13 @@ async def _ensure_subscriptions_from_registry(
                     "stream_run_id": stream_run_id,
                 }
             )
-            logger.info(
+            logger.bind(step_run_id=step_run_id).info(
                 f"Auto-registered stream subscription for step '{step_meta.name}' "
-                f"on stream '{stream_id}'",
-                step_run_id=step_run_id,
+                f"on stream '{stream_id}'"
             )
         except Exception as e:
-            logger.error(
-                f"Failed to auto-register subscription for step '{step_meta.name}': {e}",
-                stream_id=stream_id,
+            logger.bind(stream_id=stream_id).error(
+                f"Failed to auto-register subscription for step '{step_meta.name}': {e}"
             )
 
     if stream_run_id is None or not created:

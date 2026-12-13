@@ -257,13 +257,9 @@ async def _publish_and_dispatch(
         metadata=metadata or {},
     )
 
-    logger.info(
-        f"Signal published: {signal_type} to {stream_id}",
-        signal_id=signal_id,
-        stream_id=stream_id,
-        signal_type=signal_type,
-        sequence=sequence,
-    )
+    logger.bind(
+        signal_id=signal_id, stream_id=stream_id, signal_type=signal_type, sequence=sequence
+    ).info(f"Signal published: {signal_type} to {stream_id}")
 
     # Record SIGNAL_PUBLISHED event in caller's workflow log (if in workflow context)
     if source_run_id:
@@ -373,11 +369,8 @@ async def schedule_signal(
         stream_run_id=stream_run_id,
         metadata=metadata,
     )
-    logger.info(
-        f"Signal scheduled: {signal_type} → {stream_id} in {delay_seconds}s",
-        sched_id=sched_id,
-        stream_id=stream_id,
-        signal_type=signal_type,
+    logger.bind(sched_id=sched_id, stream_id=stream_id, signal_type=signal_type).info(
+        f"Signal scheduled: {signal_type} → {stream_id} in {delay_seconds}s"
     )
     return sched_id
 

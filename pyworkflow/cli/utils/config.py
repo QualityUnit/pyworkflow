@@ -86,7 +86,9 @@ def load_config() -> dict[str, Any]:
             # For dedicated pyworkflow.toml files, get the pyworkflow section
             config = data.get("pyworkflow", data)
 
-        logger.debug(f"Configuration loaded: {config}")
+        # Values can hold credentials (DB passwords, broker URLs, API keys):
+        # log only the section names, never the config itself.
+        logger.debug("Configuration loaded with sections: {}", sorted(config))
         return config
 
     except Exception as e:

@@ -491,10 +491,8 @@ class SingletonWorkflowTask(Task):
         if self.release_lock_on_failure or max_retries_exceeded:
             self.release_lock(task_args=args, task_kwargs=kwargs)
             if max_retries_exceeded:
-                logger.warning(
-                    f"Task {self.name} failed after {current_retries} retries. Lock released.",
-                    task_id=task_id,
-                    error=str(exc),
+                logger.bind(task_id=task_id, error=str(exc)).warning(
+                    f"Task {self.name} failed after {current_retries} retries. Lock released."
                 )
 
         # Log appropriately. Keep str(exc) out of the message string: when
@@ -504,12 +502,9 @@ class SingletonWorkflowTask(Task):
         if isinstance(exc, WorkerLostError):
             logger.warning("Task interrupted due to worker loss", task_id=task_id)
         else:
-            logger.error(
-                f"Task {self.name} failed",
-                task_id=task_id,
-                error=str(exc),
-                traceback=einfo.traceback if einfo else None,
-            )
+            logger.bind(
+                task_id=task_id, error=str(exc), traceback=einfo.traceback if einfo else None
+            ).error(f"Task {self.name} failed")
 
     def on_retry(
         self,
@@ -522,8 +517,6 @@ class SingletonWorkflowTask(Task):
         """Release lock during retry to allow retry task to acquire it."""
         # Release lock so retry can acquire it via apply_async()
         self.release_lock(task_args=args, task_kwargs=kwargs)
-        logger.warning(
-            f"Task {self.name} retrying (lock released for retry)",
-            task_id=task_id,
-            retry_count=self.request.retries,
+        logger.bind(task_id=task_id, retry_count=self.request.retries).warning(
+            f"Task {self.name} retrying (lock released for retry)"
         )

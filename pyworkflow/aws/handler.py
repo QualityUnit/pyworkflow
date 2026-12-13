@@ -102,7 +102,11 @@ def aws_workflow_handler(workflow_fn: F) -> Callable[[dict[str, Any], Any], Any]
                 "For local testing, use create_test_handler() from pyworkflow.aws.testing"
             )
 
-        logger.info(f"Starting AWS workflow: {workflow_name}", event=event)
+        # The event carries the workflow's input, which may hold secrets or
+        # tenant data: log only its keys.
+        logger.bind(event_keys=sorted(event) if isinstance(event, dict) else None).info(
+            f"Starting AWS workflow: {workflow_name}"
+        )
 
         # Create PyWorkflow AWS context adapter
         aws_ctx = AWSWorkflowContext(context)
@@ -137,11 +141,7 @@ def aws_workflow_handler(workflow_fn: F) -> Callable[[dict[str, Any], Any], Any]
             return result
 
         except Exception as e:
-            logger.error(
-                f"AWS workflow failed: {workflow_name}",
-                error=str(e),
-                exc_info=True,
-            )
+            logger.bind(error=str(e), exc_info=True).error(f"AWS workflow failed: {workflow_name}")
             raise
 
         finally:

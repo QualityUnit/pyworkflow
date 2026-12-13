@@ -40,6 +40,10 @@ if TYPE_CHECKING:
 
 # Type for step functions
 T = TypeVar("T")
+
+_LOG_LEVELS = frozenset(
+    {"trace", "debug", "info", "success", "warning", "error", "critical", "exception"}
+)
 StepFunction = Callable[..., T | Coroutine[Any, Any, T]]
 
 # Global context variable - the implicit context
@@ -535,13 +539,12 @@ class WorkflowContext(ABC):
             level: Log level (debug, info, warning, error)
             **kwargs: Additional context to include in log
         """
-        log_fn = getattr(logger, level, logger.info)
-        log_fn(
-            message,
-            run_id=self._run_id,
-            workflow_name=self._workflow_name,
-            **kwargs,
-        )
+        # Context goes through bind(), never as format kwargs: loguru would
+        # otherwise str.format() the message, and messages here routinely
+        # embed caller data (``ctx.log(f"Processing {data}")``).
+        bound = logger.bind(run_id=self._run_id, workflow_name=self._workflow_name, **kwargs)
+        log_fn = getattr(bound, level, None) if level in _LOG_LEVELS else None
+        (log_fn or bound.info)(message)
 
     def __enter__(self) -> WorkflowContext:
         """Context manager entry - set as current context."""

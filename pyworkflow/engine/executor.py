@@ -233,23 +233,17 @@ async def start(
         if existing_run:
             if existing_run.status == RunStatus.RUNNING:
                 raise WorkflowAlreadyRunningError(existing_run.run_id)
-            logger.info(
-                f"Workflow with idempotency key '{idempotency_key}' already exists",
-                run_id=existing_run.run_id,
-                status=existing_run.status.value,
+            logger.bind(run_id=existing_run.run_id, status=existing_run.status.value).info(
+                f"Workflow with idempotency key '{idempotency_key}' already exists"
             )
             return existing_run.run_id
 
     # Generate run_id
     run_id = f"run_{uuid.uuid4().hex[:16]}"
 
-    logger.info(
-        f"Starting workflow: {workflow_name}",
-        run_id=run_id,
-        workflow_name=workflow_name,
-        runtime=runtime_name,
-        durable=effective_durable,
-    )
+    logger.bind(
+        run_id=run_id, workflow_name=workflow_name, runtime=runtime_name, durable=effective_durable
+    ).info(f"Starting workflow: {workflow_name}")
 
     # Resolve the strategy here, at the entry point: from this call on every
     # layer receives a concrete WorkflowRunStrategy, never None.
@@ -314,11 +308,7 @@ async def resume(
             "or pass storage=... to resume()"
         )
 
-    logger.info(
-        f"Resuming workflow: {run_id}",
-        run_id=run_id,
-        runtime=runtime_name,
-    )
+    logger.bind(run_id=run_id, runtime=runtime_name).info(f"Resuming workflow: {run_id}")
 
     return await runtime_instance.resume_workflow(
         run_id=run_id,
@@ -380,10 +370,8 @@ async def _execute_workflow_local(
             run_id=run_id, status=RunStatus.COMPLETED, result=serialize_args(result)
         )
 
-        logger.info(
-            f"Workflow completed successfully: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
+        logger.bind(run_id=run_id, workflow_name=workflow_name).info(
+            f"Workflow completed successfully: {workflow_name}"
         )
 
         return result
@@ -417,11 +405,8 @@ async def _execute_workflow_local(
         # ordering is correct by construction.
         await record_step_suspended_if_needed(storage, run_id, e)
 
-        logger.info(
-            f"Workflow suspended: {e.reason}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+            f"Workflow suspended: {e.reason}"
         )
 
         return None
@@ -437,10 +422,8 @@ async def _execute_workflow_local(
             new_kwargs=e.workflow_kwargs,
         )
 
-        logger.info(
-            f"Workflow continued as new: {workflow_name}",
-            old_run_id=run_id,
-            new_run_id=new_run_id,
+        logger.bind(old_run_id=run_id, new_run_id=new_run_id).info(
+            f"Workflow continued as new: {workflow_name}"
         )
 
         return None
@@ -449,12 +432,8 @@ async def _execute_workflow_local(
         # Workflow failed
         await storage.update_run_status(run_id=run_id, status=RunStatus.FAILED, error=str(e))
 
-        logger.error(
-            f"Workflow failed: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            error=str(e),
-            exc_info=True,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, error=str(e), exc_info=True).error(
+            f"Workflow failed: {workflow_name}"
         )
 
         raise
@@ -766,10 +745,8 @@ async def cancel_workflow(
         RunStatus.CONTINUED_AS_NEW,
     }
     if run.status in terminal_statuses:
-        logger.info(
-            f"Workflow already in terminal state: {run.status.value}",
-            run_id=run_id,
-            status=run.status.value,
+        logger.bind(run_id=run_id, status=run.status.value).info(
+            f"Workflow already in terminal state: {run.status.value}"
         )
         return False
 
@@ -825,10 +802,8 @@ async def cancel_workflow(
         while elapsed < effective_timeout:
             run = await storage.get_run(run_id)
             if run and run.status in terminal_statuses:
-                logger.info(
-                    f"Workflow reached terminal state: {run.status.value}",
-                    run_id=run_id,
-                    status=run.status.value,
+                logger.bind(run_id=run_id, status=run.status.value).info(
+                    f"Workflow reached terminal state: {run.status.value}"
                 )
                 return True
 

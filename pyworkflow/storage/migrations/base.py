@@ -248,9 +248,8 @@ class MigrationRunner(ABC):
 
         # Get current version
         current_version = await self.get_current_version()
-        logger.info(
-            f"MIGRATION: current schema version = {current_version}",
-            runner=runner_name,
+        logger.bind(runner=runner_name).info(
+            f"MIGRATION: current schema version = {current_version}"
         )
 
         # If no migrations recorded, check for existing schema
@@ -269,32 +268,24 @@ class MigrationRunner(ABC):
         # Get and apply pending migrations
         pending = self.registry.get_pending(current_version)
         pending_versions = [m.version for m in pending]
-        logger.info(
-            f"MIGRATION: pending migrations = {pending_versions}",
-            runner=runner_name,
-            current_version=current_version,
+        logger.bind(runner=runner_name, current_version=current_version).info(
+            f"MIGRATION: pending migrations = {pending_versions}"
         )
         applied: list[AppliedMigration] = []
 
         for migration in pending:
-            logger.info(
-                f"MIGRATION: applying v{migration.version} — {migration.description}",
-                runner=runner_name,
-                version=migration.version,
+            logger.bind(runner=runner_name, version=migration.version).info(
+                f"MIGRATION: applying v{migration.version} — {migration.description}"
             )
             try:
                 await self.apply_migration(migration)
             except Exception:
-                logger.exception(
-                    f"MIGRATION: v{migration.version} FAILED — {migration.description}",
-                    runner=runner_name,
-                    version=migration.version,
+                logger.bind(runner=runner_name, version=migration.version).exception(
+                    f"MIGRATION: v{migration.version} FAILED — {migration.description}"
                 )
                 raise
-            logger.info(
-                f"MIGRATION: v{migration.version} applied successfully",
-                runner=runner_name,
-                version=migration.version,
+            logger.bind(runner=runner_name, version=migration.version).info(
+                f"MIGRATION: v{migration.version} applied successfully"
             )
             applied.append(
                 AppliedMigration(
@@ -304,10 +295,8 @@ class MigrationRunner(ABC):
                 )
             )
 
-        logger.info(
-            f"MIGRATION: run_migrations() completed, applied {len(applied)} migration(s)",
-            runner=runner_name,
-            applied_versions=[a.version for a in applied],
+        logger.bind(runner=runner_name, applied_versions=[a.version for a in applied]).info(
+            f"MIGRATION: run_migrations() completed, applied {len(applied)} migration(s)"
         )
         return applied
 

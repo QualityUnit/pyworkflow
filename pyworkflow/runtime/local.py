@@ -62,12 +62,9 @@ async def _handle_parent_completion_local(
     if not running_children:
         return
 
-    logger.info(
-        f"Cancelling {len(running_children)} child workflow(s) due to parent {status.value}",
-        parent_run_id=run_id,
-        parent_status=status.value,
-        child_count=len(running_children),
-    )
+    logger.bind(
+        parent_run_id=run_id, parent_status=status.value, child_count=len(running_children)
+    ).info(f"Cancelling {len(running_children)} child workflow(s) due to parent {status.value}")
 
     for child in running_children:
         try:
@@ -99,18 +96,13 @@ async def _handle_parent_completion_local(
                 )
                 await storage.record_event(cancel_event)
 
-            logger.info(
-                f"Cancelled child workflow: {child.workflow_name}",
-                parent_run_id=run_id,
-                child_run_id=child.run_id,
+            logger.bind(parent_run_id=run_id, child_run_id=child.run_id).info(
+                f"Cancelled child workflow: {child.workflow_name}"
             )
 
         except Exception as e:
-            logger.error(
-                f"Failed to cancel child workflow: {child.workflow_name}",
-                parent_run_id=run_id,
-                child_run_id=child.run_id,
-                error=str(e),
+            logger.bind(parent_run_id=run_id, child_run_id=child.run_id, error=str(e)).error(
+                f"Failed to cancel child workflow: {child.workflow_name}"
             )
 
 
@@ -148,11 +140,8 @@ class LocalRuntime(Runtime):
         from pyworkflow.serialization.encoder import serialize_args, serialize_kwargs
         from pyworkflow.storage.schemas import RunStatus, WorkflowRun
 
-        logger.info(
-            f"Starting workflow locally: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            durable=durable,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, durable=durable).info(
+            f"Starting workflow locally: {workflow_name}"
         )
 
         if durable and storage is not None:
@@ -212,11 +201,8 @@ class LocalRuntime(Runtime):
                 # Cancel all running children (TERMINATE policy)
                 await _handle_parent_completion_local(run_id, RunStatus.COMPLETED, storage)
 
-            logger.info(
-                f"Workflow completed: {workflow_name}",
-                run_id=run_id,
-                workflow_name=workflow_name,
-                durable=durable,
+            logger.bind(run_id=run_id, workflow_name=workflow_name, durable=durable).info(
+                f"Workflow completed: {workflow_name}"
             )
 
             return run_id
@@ -237,11 +223,8 @@ class LocalRuntime(Runtime):
                 # Cancel all running children (TERMINATE policy)
                 await _handle_parent_completion_local(run_id, RunStatus.CANCELLED, storage)
 
-            logger.info(
-                f"Workflow cancelled: {workflow_name}",
-                run_id=run_id,
-                workflow_name=workflow_name,
-                reason=e.reason,
+            logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+                f"Workflow cancelled: {workflow_name}"
             )
 
             return run_id
@@ -299,11 +282,8 @@ class LocalRuntime(Runtime):
                     resume_at=resume_at,
                 )
             else:
-                logger.info(
-                    f"Workflow suspended: {e.reason}",
-                    run_id=run_id,
-                    workflow_name=workflow_name,
-                    reason=e.reason,
+                logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+                    f"Workflow suspended: {e.reason}"
                 )
 
             return run_id
@@ -327,11 +307,8 @@ class LocalRuntime(Runtime):
                     new_kwargs=e.workflow_kwargs,
                 )
 
-                logger.info(
-                    f"Workflow continued as new: {workflow_name}",
-                    run_id=run_id,
-                    workflow_name=workflow_name,
-                    new_run_id=new_run_id,
+                logger.bind(run_id=run_id, workflow_name=workflow_name, new_run_id=new_run_id).info(
+                    f"Workflow continued as new: {workflow_name}"
                 )
 
             return run_id
@@ -346,13 +323,9 @@ class LocalRuntime(Runtime):
                 # Cancel all running children (TERMINATE policy)
                 await _handle_parent_completion_local(run_id, RunStatus.FAILED, storage)
 
-            logger.error(
-                f"Workflow failed: {workflow_name}",
-                run_id=run_id,
-                workflow_name=workflow_name,
-                error=str(e),
-                exc_info=True,
-            )
+            logger.bind(
+                run_id=run_id, workflow_name=workflow_name, error=str(e), exc_info=True
+            ).error(f"Workflow failed: {workflow_name}")
 
             raise
 
@@ -373,12 +346,9 @@ class LocalRuntime(Runtime):
         if not run:
             raise WorkflowNotFoundError(run_id)
 
-        logger.info(
-            f"Resuming workflow locally: {run.workflow_name}",
-            run_id=run_id,
-            workflow_name=run.workflow_name,
-            current_status=run.status.value,
-        )
+        logger.bind(
+            run_id=run_id, workflow_name=run.workflow_name, current_status=run.status.value
+        ).info(f"Resuming workflow locally: {run.workflow_name}")
 
         # Get workflow function
         workflow_meta = get_workflow(run.workflow_name)
@@ -431,10 +401,8 @@ class LocalRuntime(Runtime):
             # Cancel all running children (TERMINATE policy)
             await _handle_parent_completion_local(run_id, RunStatus.COMPLETED, storage)
 
-            logger.info(
-                f"Workflow resumed and completed: {run.workflow_name}",
-                run_id=run_id,
-                workflow_name=run.workflow_name,
+            logger.bind(run_id=run_id, workflow_name=run.workflow_name).info(
+                f"Workflow resumed and completed: {run.workflow_name}"
             )
 
             return result
@@ -454,11 +422,8 @@ class LocalRuntime(Runtime):
             # Cancel all running children (TERMINATE policy)
             await _handle_parent_completion_local(run_id, RunStatus.CANCELLED, storage)
 
-            logger.info(
-                f"Workflow cancelled on resume: {run.workflow_name}",
-                run_id=run_id,
-                workflow_name=run.workflow_name,
-                reason=e.reason,
+            logger.bind(run_id=run_id, workflow_name=run.workflow_name, reason=e.reason).info(
+                f"Workflow cancelled on resume: {run.workflow_name}"
             )
 
             return None
@@ -491,11 +456,8 @@ class LocalRuntime(Runtime):
             # Record STEP_SUSPENDED for inline step_hook suspensions.
             await record_step_suspended_if_needed(storage, run_id, e)
 
-            logger.info(
-                f"Workflow suspended again: {e.reason}",
-                run_id=run_id,
-                workflow_name=run.workflow_name,
-                reason=e.reason,
+            logger.bind(run_id=run_id, workflow_name=run.workflow_name, reason=e.reason).info(
+                f"Workflow suspended again: {e.reason}"
             )
 
             # Fast-answer race: if the answer already arrived (e.g. resume_hook()
@@ -523,11 +485,8 @@ class LocalRuntime(Runtime):
                 new_kwargs=e.workflow_kwargs,
             )
 
-            logger.info(
-                f"Workflow continued as new on resume: {run.workflow_name}",
-                run_id=run_id,
-                workflow_name=run.workflow_name,
-                new_run_id=new_run_id,
+            logger.bind(run_id=run_id, workflow_name=run.workflow_name, new_run_id=new_run_id).info(
+                f"Workflow continued as new on resume: {run.workflow_name}"
             )
 
             return None
@@ -539,13 +498,9 @@ class LocalRuntime(Runtime):
             # Cancel all running children (TERMINATE policy)
             await _handle_parent_completion_local(run_id, RunStatus.FAILED, storage)
 
-            logger.error(
-                f"Workflow failed on resume: {run.workflow_name}",
-                run_id=run_id,
-                workflow_name=run.workflow_name,
-                error=str(e),
-                exc_info=True,
-            )
+            logger.bind(
+                run_id=run_id, workflow_name=run.workflow_name, error=str(e), exc_info=True
+            ).error(f"Workflow failed on resume: {run.workflow_name}")
 
             raise
 
@@ -591,20 +546,14 @@ class LocalRuntime(Runtime):
             triggered_by_hook_id: Optional hook ID that triggered this resume.
                                   Not used in local runtime (no queueing).
         """
-        logger.info(
-            f"Scheduling immediate workflow resume: {run_id}",
-            run_id=run_id,
-            triggered_by_hook_id=triggered_by_hook_id,
+        logger.bind(run_id=run_id, triggered_by_hook_id=triggered_by_hook_id).info(
+            f"Scheduling immediate workflow resume: {run_id}"
         )
 
         try:
             await self.resume_workflow(run_id, storage)
         except Exception as e:
-            logger.error(
-                f"Failed to resume workflow: {e}",
-                run_id=run_id,
-                exc_info=True,
-            )
+            logger.bind(run_id=run_id, exc_info=True).error(f"Failed to resume workflow: {e}")
             raise
 
     async def schedule_wake(
@@ -619,11 +568,9 @@ class LocalRuntime(Runtime):
         Note: Local runtime cannot auto-schedule wake-ups.
         User must manually call resume().
         """
-        logger.info(
+        logger.bind(run_id=run_id, wake_time=wake_time.isoformat()).info(
             f"Workflow {run_id} suspended until {wake_time}. "
-            "Call resume() manually to continue (local runtime does not support auto-wake).",
-            run_id=run_id,
-            wake_time=wake_time.isoformat(),
+            "Call resume() manually to continue (local runtime does not support auto-wake)."
         )
 
     async def start_child_workflow(
@@ -723,10 +670,8 @@ class LocalRuntime(Runtime):
             )
             await storage.record_event(completion_event)
 
-            logger.info(
-                f"Child workflow completed: {workflow_name}",
-                parent_run_id=parent_run_id,
-                child_run_id=child_run_id,
+            logger.bind(parent_run_id=parent_run_id, child_run_id=child_run_id).info(
+                f"Child workflow completed: {workflow_name}"
             )
 
             # If parent is waiting, trigger resumption
@@ -737,10 +682,8 @@ class LocalRuntime(Runtime):
             # Child workflow suspended (e.g., sleep, hook)
             # Update status and don't notify parent yet - handled on child resumption
             await storage.update_run_status(child_run_id, RunStatus.SUSPENDED)
-            logger.debug(
-                f"Child workflow suspended: {workflow_name}",
-                parent_run_id=parent_run_id,
-                child_run_id=child_run_id,
+            logger.bind(parent_run_id=parent_run_id, child_run_id=child_run_id).debug(
+                f"Child workflow suspended: {workflow_name}"
             )
 
         except Exception as e:
@@ -760,12 +703,9 @@ class LocalRuntime(Runtime):
             )
             await storage.record_event(failure_event)
 
-            logger.error(
-                f"Child workflow failed: {workflow_name}",
-                parent_run_id=parent_run_id,
-                child_run_id=child_run_id,
-                error=error_msg,
-            )
+            logger.bind(
+                parent_run_id=parent_run_id, child_run_id=child_run_id, error=error_msg
+            ).error(f"Child workflow failed: {workflow_name}")
 
             # If parent is waiting, trigger resumption (will raise error on replay)
             if wait_for_completion:

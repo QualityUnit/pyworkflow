@@ -300,13 +300,12 @@ async def execute_workflow_with_context(
         # when event_log is provided
         result = None  # For tracing in finally block
 
-        logger.info(
-            f"Executing workflow: {workflow_name}",
+        logger.bind(
             run_id=run_id,
             workflow_name=workflow_name,
             durable=is_durable,
             is_replay=bool(event_log),
-        )
+        ).info(f"Executing workflow: {workflow_name}")
 
         # Execute workflow function
         result = await workflow_func(*args, **kwargs)
@@ -321,11 +320,8 @@ async def execute_workflow_with_context(
             )
             await storage.record_event(completion_event)
 
-        logger.info(
-            f"Workflow completed: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            durable=is_durable,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, durable=is_durable).info(
+            f"Workflow completed: {workflow_name}"
         )
 
         return result
@@ -333,33 +329,26 @@ async def execute_workflow_with_context(
     except SuspensionSignal as e:
         # Workflow suspended (sleep/hook) - only happens in durable mode
         # Don't end tracing - will continue on resume
-        logger.info(
-            f"Workflow suspended: {e.reason}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+            f"Workflow suspended: {e.reason}"
         )
         raise
 
     except ContinueAsNewSignal as e:
         # Workflow continuing as new execution
-        logger.info(
-            f"Workflow continuing as new: {workflow_name}",
+        logger.bind(
             run_id=run_id,
             workflow_name=workflow_name,
             new_args=e.workflow_args,
             new_kwargs=e.workflow_kwargs,
-        )
+        ).info(f"Workflow continuing as new: {workflow_name}")
         # Re-raise for caller (executor) to handle continuation
         raise
 
     except CancellationError as e:
         # Workflow was cancelled
-        logger.info(
-            f"Workflow cancelled: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            reason=e.reason,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, reason=e.reason).info(
+            f"Workflow cancelled: {workflow_name}"
         )
 
         # Record cancellation event (durable mode only)
@@ -375,12 +364,8 @@ async def execute_workflow_with_context(
 
     except Exception as e:
         # Workflow failed
-        logger.error(
-            f"Workflow failed: {workflow_name}",
-            run_id=run_id,
-            workflow_name=workflow_name,
-            error=str(e),
-            exc_info=True,
+        logger.bind(run_id=run_id, workflow_name=workflow_name, error=str(e), exc_info=True).error(
+            f"Workflow failed: {workflow_name}"
         )
 
         # Record failure event (durable mode only)

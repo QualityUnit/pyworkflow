@@ -191,11 +191,10 @@ class PyWorkflowScheduler(Scheduler):
                         queue="pyworkflow.schedules",
                     )
 
-                    logger.info(
-                        f"Triggered scheduled workflow: {schedule.workflow_name}",
+                    logger.bind(
                         schedule_id=schedule.schedule_id,
                         next_run=next_run_time.isoformat() if next_run_time else None,
-                    )
+                    ).info(f"Triggered scheduled workflow: {schedule.workflow_name}")
                 else:
                     # Record skip and update next run time
                     schedule.skipped_runs += 1
@@ -208,9 +207,8 @@ class PyWorkflowScheduler(Scheduler):
                     schedule.updated_at = datetime.now(UTC)
                     await storage.update_schedule(schedule)
 
-                    logger.info(
-                        f"Skipped scheduled workflow: {schedule.workflow_name} ({reason})",
-                        schedule_id=schedule.schedule_id,
+                    logger.bind(schedule_id=schedule.schedule_id).info(
+                        f"Skipped scheduled workflow: {schedule.workflow_name} ({reason})"
                     )
 
             except Exception as e:

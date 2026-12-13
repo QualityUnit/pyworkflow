@@ -1,0 +1,8 @@
+# Changes to CI, release automation, agent configuration and dependencies need a
+# code-owner review (the "main review" ruleset requires it).
+/.github/        @yasha-dev1
+/.mcp.json       @yasha-dev1
+/CLAUDE.md       @yasha-dev1
+/SECURITY.md     @yasha-dev1
+/pyproject.toml  @yasha-dev1
+/poetry.lock     @yasha-dev1

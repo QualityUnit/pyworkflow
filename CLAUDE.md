@@ -64,12 +64,18 @@ pyworkflow/
 Changes to these paths require additional test coverage and **human review**:
 
 - `pyproject.toml` — dependency versions, build config, tool settings
+- `poetry.lock` — locked dependency set installed by CI
 - `pyworkflow/engine/executor.py` — main execution loop
 - `pyworkflow/engine/replay.py` — event replay; bugs here corrupt workflow state
 - `pyworkflow/celery/tasks.py` — Celery task entry points, recovery logic
 - `pyworkflow/storage/base.py` — StorageBackend ABC; breaking changes affect all backends
 
-These are **Tier 3 (high risk)** per `harness.config.json`. All Tier 3 changes require: lint + type-check + full test suite + review-agent sign-off + manual human review.
+These are **Tier 3 (high risk)**. All Tier 3 changes require: lint + type-check + full test suite + manual human review.
+
+Risk tiers:
+- **Tier 1** — docs, markdown, license and other non-code metadata
+- **Tier 2** — source code, tests, examples, workflows, `.pre-commit-config.yaml`, `docker-compose.yaml`
+- **Tier 3** — the critical paths above
 
 ## Security Constraints
 
@@ -90,13 +96,13 @@ poetry add --group dev <pkg>  # Add dev-only dependency
 - Do not upgrade major versions (e.g., Celery 5→6, Pydantic 2→3) without explicit instruction
 - Pin exact versions for production deps; use `>=` ranges for library deps in `pyproject.toml`
 
-## Harness System Reference
+## Repository Guardrails
 
-- Risk tiers are defined in `harness.config.json`
-- CI gates enforce risk-appropriate checks (lint, type-check, tests, review-agent) on every PR
-- A review agent automatically reviews PRs and flags issues before human merge
+- `main` is protected by rulesets: changes land only through a squash-merged PR with the `All Tests Passed` check green (CI job `test-all` in `.github/workflows/ci.yml`); no force-push or deletion. A second ruleset requires 1 approval and code-owner review (`.github/CODEOWNERS`); admins may bypass it only when merging a PR.
+- `v*` release tags can be created only by admins and can never be moved or deleted. PyPI publishing runs in the `pypi` environment, which accepts only `v*` tags and needs a reviewer to approve each release.
+- The default `GITHUB_TOKEN` is read-only; workflows request extra permissions per job.
 - Pre-commit hooks (`ruff`, `ruff-format`) enforce local quality checks on every commit
-- **Chrome DevTools MCP**: `.mcp.json` at project root configures `@modelcontextprotocol/server-puppeteer` — agents can use `mcp__puppeteer__*` tools to navigate, screenshot, inspect DOM, and validate UI behavior
+- Report vulnerabilities privately as described in `SECURITY.md`
 - See `docs/architecture.md` and `docs/conventions.md` for detailed guidelines
 
 ## PR Conventions

@@ -215,8 +215,8 @@ test: add integration test for DynamoDB backend
 | Tier | Scope | Required Checks |
 |---|---|---|
 | **Tier 1** (low) | Docs, comments, config | lint |
-| **Tier 2** (medium) | Feature code, new primitives, storage backends | lint, mypy, pytest, review-agent |
-| **Tier 3** (high) | `engine/executor.py`, `engine/replay.py`, `core/exceptions.py`, storage migrations | lint, mypy, pytest, review-agent, manual sign-off |
+| **Tier 2** (medium) | Feature code, new primitives, storage backends | lint, mypy, pytest |
+| **Tier 3** (high) | `engine/executor.py`, `engine/replay.py`, `core/exceptions.py`, storage migrations | lint, mypy, pytest, manual sign-off |
 
 **Automated checks**: lint (ruff), type correctness (mypy), full test suite (pytest).
 

@@ -18,7 +18,13 @@ from aiobotocore.session import get_session
 from botocore.exceptions import ClientError
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend, scope_from_storage
+from pyworkflow.storage.base import (
+    StorageBackend,
+    clamp_list_page,
+    require_hook_run_id,
+    scope_from_storage,
+    warn_hook_lookup_without_run_id,
+)
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -400,6 +406,7 @@ class DynamoDBStorageBackend(StorageBackend):
         cursor: str | None = None,
     ) -> tuple[list[WorkflowRun], str | None]:
         """List workflow runs with optional filtering and pagination."""
+        limit, _ = clamp_list_page(limit)
         async with self._get_client() as client:
             # Use GSI1 for status-based queries, otherwise scan
             if status:
@@ -796,6 +803,13 @@ class DynamoDBStorageBackend(StorageBackend):
 
     async def get_hook(self, hook_id: str, run_id: str | None = None) -> Hook | None:
         """Retrieve a hook by ID (requires run_id for composite key)."""
+        if not run_id:
+            # Deprecated: old record format without run_id
+            warn_hook_lookup_without_run_id()
+        return await self._get_hook_item(hook_id, run_id)
+
+    async def _get_hook_item(self, hook_id: str, run_id: str | None) -> Hook | None:
+        """Read a hook record (old record format when run_id is None)."""
         async with self._get_client() as client:
             if run_id:
                 response = await client.get_item(
@@ -806,7 +820,6 @@ class DynamoDBStorageBackend(StorageBackend):
                     },
                 )
             else:
-                # Fallback: try old format without run_id
                 response = await client.get_item(
                     TableName=self.table_name,
                     Key={
@@ -839,7 +852,8 @@ class DynamoDBStorageBackend(StorageBackend):
             hook_id = self._deserialize_value(items[0]["hook_id"])
             run_id_attr = items[0].get("run_id")
             run_id = self._deserialize_value(run_id_attr) if run_id_attr else None
-            return await self.get_hook(hook_id, run_id)
+            # Token items of old releases carry no run_id: old record format
+            return await self._get_hook_item(hook_id, run_id)
 
     async def update_hook_status(
         self,
@@ -849,6 +863,7 @@ class DynamoDBStorageBackend(StorageBackend):
         run_id: str | None = None,
     ) -> None:
         """Update hook status and optionally payload."""
+        run_id = require_hook_run_id(run_id, "update_hook_status")
         async with self._get_client() as client:
             update_expr = "SET #status = :status"
             expr_names = {"#status": "status"}
@@ -862,7 +877,7 @@ class DynamoDBStorageBackend(StorageBackend):
                 update_expr += ", received_at = :received_at"
                 expr_values[":received_at"] = {"S": datetime.now(UTC).isoformat()}
 
-            pk = f"HOOK#{run_id}#{hook_id}" if run_id else f"HOOK#{hook_id}"
+            pk = f"HOOK#{run_id}#{hook_id}"
 
             await client.update_item(
                 TableName=self.table_name,
@@ -883,6 +898,7 @@ class DynamoDBStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Hook]:
         """List hooks with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         async with self._get_client() as client:
             if run_id:
                 # Use GSI1 for run_id-based queries
@@ -1263,6 +1279,7 @@ class DynamoDBStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Schedule]:
         """List schedules with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         async with self._get_client() as client:
             if workflow_name:
                 # Use GSI2 for workflow_name queries

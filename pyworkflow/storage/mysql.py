@@ -16,7 +16,15 @@ from typing import Any
 import aiomysql
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend, scope_from_storage
+from pyworkflow.storage.base import (
+    UNSCOPED_STREAM_RUN_ID,
+    StorageBackend,
+    clamp_list_page,
+    escape_like,
+    require_hook_run_id,
+    scope_from_storage,
+    warn_hook_lookup_without_run_id,
+)
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -633,6 +641,7 @@ class MySQLStorageBackend(StorageBackend):
         (input_args, input_kwargs, result, metadata) are NOT fetched and carry placeholder
         defaults. Use get_run() when the full payload is required. See issue #482.
         """
+        limit, _ = clamp_list_page(limit)
         pool = self._ensure_connected()
 
         conditions = []
@@ -648,8 +657,11 @@ class MySQLStorageBackend(StorageBackend):
             params.append(cursor)
 
         if query:
-            conditions.append("(workflow_name LIKE %s OR input_kwargs LIKE %s)")
-            search_param = f"%{query}%"
+            # The user's % and _ match literally
+            conditions.append(
+                "(workflow_name LIKE %s ESCAPE '!' OR input_kwargs LIKE %s ESCAPE '!')"
+            )
+            search_param = f"%{escape_like(query)}%"
             params.extend([search_param, search_param])
 
         if status:
@@ -971,7 +983,8 @@ class MySQLStorageBackend(StorageBackend):
                     (run_id, hook_id),
                 )
             else:
-                # Fallback: find any hook with this ID (may return wrong one if duplicates)
+                # Deprecated: any run's hook with this id
+                warn_hook_lookup_without_run_id()
                 await cur.execute("SELECT * FROM hooks WHERE hook_id = %s", (hook_id,))
             row = await cur.fetchone()
 
@@ -1001,6 +1014,7 @@ class MySQLStorageBackend(StorageBackend):
         run_id: str | None = None,
     ) -> None:
         """Update hook status and optionally payload."""
+        run_id = require_hook_run_id(run_id, "update_hook_status")
         pool = self._ensure_connected()
 
         updates = ["status = %s"]
@@ -1014,20 +1028,13 @@ class MySQLStorageBackend(StorageBackend):
             updates.append("received_at = %s")
             params.append(datetime.now(UTC))
 
+        params.append(run_id)
+        params.append(hook_id)
         async with pool.acquire() as conn, conn.cursor() as cur:
-            if run_id:
-                params.append(run_id)
-                params.append(hook_id)
-                await cur.execute(
-                    f"UPDATE hooks SET {', '.join(updates)} WHERE run_id = %s AND hook_id = %s",
-                    tuple(params),
-                )
-            else:
-                params.append(hook_id)
-                await cur.execute(
-                    f"UPDATE hooks SET {', '.join(updates)} WHERE hook_id = %s",
-                    tuple(params),
-                )
+            await cur.execute(
+                f"UPDATE hooks SET {', '.join(updates)} WHERE run_id = %s AND hook_id = %s",
+                tuple(params),
+            )
 
     async def list_hooks(
         self,
@@ -1037,6 +1044,7 @@ class MySQLStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Hook]:
         """List hooks with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         pool = self._ensure_connected()
 
         conditions = []
@@ -1370,6 +1378,7 @@ class MySQLStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Schedule]:
         """List schedules with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         pool = self._ensure_connected()
 
         conditions = []

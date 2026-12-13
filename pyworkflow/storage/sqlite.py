@@ -17,7 +17,16 @@ from typing import Any
 import aiosqlite
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend, scope_from_storage
+from pyworkflow.storage._fs import ensure_private_dir, ensure_private_file
+from pyworkflow.storage.base import (
+    UNSCOPED_STREAM_RUN_ID,
+    StorageBackend,
+    clamp_list_page,
+    escape_like,
+    require_hook_run_id,
+    scope_from_storage,
+    warn_hook_lookup_without_run_id,
+)
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -203,14 +212,19 @@ class SQLiteStorageBackend(StorageBackend):
             db_path: Path to SQLite database file (will be created if doesn't exist)
         """
         self.db_path = Path(db_path)
-        # Ensure parent directory exists
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Ensure parent directory exists (created 0700; refuses another user's)
+        if str(db_path) != ":memory:":
+            ensure_private_dir(self.db_path.parent)
         self._db: aiosqlite.Connection | None = None
         self._initialized = False
 
     async def connect(self) -> None:
         """Initialize connection and create tables if needed."""
         if self._db is None:
+            if str(self.db_path) != ":memory:":
+                # Create the database file 0600 before SQLite opens it; SQLite
+                # gives its -wal/-shm/-journal files the database file's mode.
+                ensure_private_file(self.db_path)
             self._db = await aiosqlite.connect(str(self.db_path))
             # Enable foreign keys
             await self._db.execute("PRAGMA foreign_keys = ON")
@@ -636,6 +650,7 @@ class SQLiteStorageBackend(StorageBackend):
         (input_args, input_kwargs, result, metadata) are NOT fetched and carry placeholder
         defaults. Use get_run() when the full payload is required. See issue #482.
         """
+        limit, _ = clamp_list_page(limit)
         db = self._ensure_connected()
 
         conditions = []
@@ -652,8 +667,9 @@ class SQLiteStorageBackend(StorageBackend):
             params.append(cursor)
 
         if query:
-            conditions.append("(workflow_name LIKE ? OR input_kwargs LIKE ?)")
-            search_param = f"%{query}%"
+            # The user's % and _ match literally
+            conditions.append("(workflow_name LIKE ? ESCAPE '!' OR input_kwargs LIKE ? ESCAPE '!')")
+            search_param = f"%{escape_like(query)}%"
             params.extend([search_param, search_param])
 
         if status:
@@ -960,7 +976,8 @@ class SQLiteStorageBackend(StorageBackend):
             ) as cursor:
                 row = await cursor.fetchone()
         else:
-            # Fallback: find any hook with this ID (may return wrong one if duplicates)
+            # Deprecated: any run's hook with this id
+            warn_hook_lookup_without_run_id()
             async with db.execute(
                 f"SELECT {_HOOK_COLUMNS} FROM hooks WHERE hook_id = ?", (hook_id,)
             ) as cursor:
@@ -993,6 +1010,7 @@ class SQLiteStorageBackend(StorageBackend):
         run_id: str | None = None,
     ) -> None:
         """Update hook status and optionally payload."""
+        run_id = require_hook_run_id(run_id, "update_hook_status")
         db = self._ensure_connected()
 
         updates = ["status = ?"]
@@ -1006,19 +1024,12 @@ class SQLiteStorageBackend(StorageBackend):
             updates.append("received_at = ?")
             params.append(datetime.now(UTC).isoformat())
 
-        if run_id:
-            params.append(run_id)
-            params.append(hook_id)
-            await db.execute(
-                f"UPDATE hooks SET {', '.join(updates)} WHERE run_id = ? AND hook_id = ?",
-                tuple(params),
-            )
-        else:
-            params.append(hook_id)
-            await db.execute(
-                f"UPDATE hooks SET {', '.join(updates)} WHERE hook_id = ?",
-                tuple(params),
-            )
+        params.append(run_id)
+        params.append(hook_id)
+        await db.execute(
+            f"UPDATE hooks SET {', '.join(updates)} WHERE run_id = ? AND hook_id = ?",
+            tuple(params),
+        )
         await db.commit()
 
     async def list_hooks(
@@ -1029,6 +1040,7 @@ class SQLiteStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Hook]:
         """List hooks with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         db = self._ensure_connected()
 
         conditions = []
@@ -1332,6 +1344,7 @@ class SQLiteStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Schedule]:
         """List schedules with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         db = self._ensure_connected()
 
         conditions = []

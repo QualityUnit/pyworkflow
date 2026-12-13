@@ -46,6 +46,7 @@ from pyworkflow.core.exceptions import (
 )
 from pyworkflow.engine.events import Event, EventType
 from pyworkflow.storage.base import StorageBackend
+from pyworkflow.storage.ids import is_valid_storage_id
 
 # Token format separator
 HOOK_TOKEN_SEPARATOR = ":"
@@ -76,7 +77,10 @@ def split_hook_token(token: str) -> tuple[str, str, str | None]:
         tokens and hook references.
 
     Raises:
-        InvalidTokenError: If the token format is invalid
+        InvalidTokenError: If the token format is invalid, including a run_id
+            part that is not a valid run ID (see
+            :func:`pyworkflow.storage.ids.validate_storage_id`). The run_id is
+            checked here, before any storage lookup uses it.
     """
     if not isinstance(token, str):
         raise InvalidTokenError("Invalid token format")
@@ -84,6 +88,8 @@ def split_hook_token(token: str) -> tuple[str, str, str | None]:
     if len(parts) != 2 or not parts[0] or not parts[1]:
         raise InvalidTokenError("Invalid token format")
     run_id, rest = parts
+    if not is_valid_storage_id(run_id):
+        raise InvalidTokenError("Invalid token format")
 
     secret: str | None = None
     hook_id = rest

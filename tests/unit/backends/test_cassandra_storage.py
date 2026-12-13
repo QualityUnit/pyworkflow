@@ -616,7 +616,8 @@ class TestHookOperations:
 
         mock_session.execute.side_effect = [mock_lookup_result, mock_hook_result]
 
-        result = await mock_backend.get_hook("hook_1")
+        with pytest.warns(DeprecationWarning, match="without run_id"):
+            result = await mock_backend.get_hook("hook_1")
 
         assert result is not None
         assert result.hook_id == "hook_1"

@@ -504,7 +504,7 @@ class TestHookOperations:
         )
         await cassandra_storage.create_hook(hook)
 
-        retrieved = await cassandra_storage.get_hook("hook_001")
+        retrieved = await cassandra_storage.get_hook("hook_001", run_id="hook_test_run")
         assert retrieved is not None
         assert retrieved.hook_id == "hook_001"
         assert retrieved.token == "token_abc123"
@@ -568,9 +568,10 @@ class TestHookOperations:
             hook_id="hook_update_001",
             status=HookStatus.RECEIVED,
             payload='{"data": "webhook_payload"}',
+            run_id="hook_update_run",
         )
 
-        retrieved = await cassandra_storage.get_hook("hook_update_001")
+        retrieved = await cassandra_storage.get_hook("hook_update_001", run_id="hook_update_run")
         assert retrieved.status == HookStatus.RECEIVED
         assert retrieved.payload == '{"data": "webhook_payload"}'
 

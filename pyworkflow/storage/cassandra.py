@@ -22,7 +22,14 @@ from cassandra.cluster import Cluster, Session
 from cassandra.query import BatchStatement, SimpleStatement
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID, StorageBackend, scope_from_storage
+from pyworkflow.storage.base import (
+    UNSCOPED_STREAM_RUN_ID,
+    StorageBackend,
+    clamp_list_page,
+    require_hook_run_id,
+    scope_from_storage,
+    warn_hook_lookup_without_run_id,
+)
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -752,6 +759,7 @@ class CassandraStorageBackend(StorageBackend):
         cursor: str | None = None,
     ) -> tuple[list[WorkflowRun], str | None]:
         """List workflow runs with bucket walking pagination."""
+        limit, _ = clamp_list_page(limit)
         session = self._ensure_connected()
 
         # Get date buckets to query
@@ -1179,7 +1187,8 @@ class CassandraStorageBackend(StorageBackend):
         session = self._ensure_connected()
 
         if not run_id:
-            # First lookup run_id from lookup table
+            # Deprecated: hooks_by_id holds one run per hook id
+            warn_hook_lookup_without_run_id()
             lookup = session.execute(
                 SimpleStatement(
                     "SELECT run_id FROM hooks_by_id WHERE hook_id = %s",
@@ -1246,19 +1255,7 @@ class CassandraStorageBackend(StorageBackend):
         """Update hook status and optionally payload."""
         session = self._ensure_connected()
 
-        if not run_id:
-            # First lookup run_id from lookup table
-            lookup = session.execute(
-                SimpleStatement(
-                    "SELECT run_id FROM hooks_by_id WHERE hook_id = %s",
-                    consistency_level=self.read_consistency,
-                ),
-                (hook_id,),
-            ).one()
-
-            if not lookup:
-                return
-            run_id = lookup.run_id
+        run_id = require_hook_run_id(run_id, "update_hook_status")
 
         received_at = datetime.now(UTC) if status == HookStatus.RECEIVED else None
 
@@ -1282,6 +1279,7 @@ class CassandraStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Hook]:
         """List hooks with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         session = self._ensure_connected()
 
         if run_id:
@@ -1718,6 +1716,7 @@ class CassandraStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Schedule]:
         """List schedules with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         session = self._ensure_connected()
 
         if workflow_name:

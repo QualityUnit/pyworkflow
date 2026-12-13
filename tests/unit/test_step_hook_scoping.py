@@ -734,7 +734,8 @@ class TestFileStorageLongHookIds:
 
             hook = await storage.get_hook(hook_id, run_id)
             assert hook is not None and hook.hook_id == hook_id
-            assert (await storage.get_hook(hook_id)).hook_id == hook_id
+            with pytest.warns(DeprecationWarning, match="without run_id"):
+                assert (await storage.get_hook(hook_id)).hook_id == hook_id
             digest = hash_hook_token(tokens[0])
             assert (await storage.get_hook_by_token(digest)).hook_id == hook_id
             assert [h.hook_id for h in await storage.list_hooks(run_id=run_id)] == [hook_id]

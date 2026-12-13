@@ -332,6 +332,44 @@ pyworkflow.configure(
 )
 ```
 
+The file and SQLite backends create their directories with mode `0700` and
+their files with mode `0600`, and refuse a storage directory owned by another
+user. Pick a directory that only the workflow's user can write to.
+
+### PostgreSQL TLS
+
+`PostgresStorageBackend` and `CitusStorageBackend` take `sslmode`
+(`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`) and
+`sslrootcert` (a CA certificate file):
+
+```python
+from pyworkflow.storage.postgres import PostgresStorageBackend
+
+storage = PostgresStorageBackend(
+    host="db.internal",
+    user="pyworkflow",
+    password="...",
+    database="pyworkflow",
+    sslmode="verify-full",
+    sslrootcert="/etc/ssl/certs/db-ca.pem",
+)
+```
+
+The same options can be set with `PYWORKFLOW_POSTGRES_SSLMODE` and
+`PYWORKFLOW_POSTGRES_SSLROOTCERT`, or as `sslmode` / `sslrootcert` keys of the
+`storage` section in `pyworkflow.config.yaml`. The standard `PGSSLMODE` and
+`PGSSLROOTCERT` variables also work.
+
+<Warning>
+  When no TLS mode is set, the driver default `prefer` applies: it uses TLS
+  if the server offers it, but does not verify the server's certificate and
+  falls back to an unencrypted connection otherwise. Use `verify-full` when
+  the database is reached over a network you do not fully trust.
+</Warning>
+
+Host, user, password and database are passed to the driver as separate
+values, so they may contain any characters (`@`, `/`, `#`, `?`, ...).
+
 ---
 
 ## Per-Call Overrides

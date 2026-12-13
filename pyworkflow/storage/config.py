@@ -145,6 +145,9 @@ def storage_to_config(storage: StorageBackend | None) -> dict[str, Any] | None:
             config["user"] = getattr(storage, "user", "pyworkflow")
             config["password"] = getattr(storage, "password", "")
             config["database"] = getattr(storage, "database", "pyworkflow")
+        for ssl_key in ("sslmode", "sslrootcert"):
+            if getattr(storage, ssl_key, None):
+                config[ssl_key] = getattr(storage, ssl_key)
         return config
     elif class_name == "DynamoDBStorageBackend":
         return {
@@ -222,6 +225,11 @@ def config_to_storage(config: dict[str, Any] | None = None) -> StorageBackend:
     return storage
 
 
+def _postgres_ssl_kwargs(config: dict[str, Any]) -> dict[str, Any]:
+    """The TLS options (``sslmode``, ``sslrootcert``) of a postgres/citus config."""
+    return {key: config[key] for key in ("sslmode", "sslrootcert") if config.get(key)}
+
+
 def _create_storage_backend(config: dict[str, Any] | None) -> StorageBackend:
     """
     Internal function that creates a new storage backend instance.
@@ -286,8 +294,9 @@ def _create_storage_backend(config: dict[str, Any] | None) -> StorageBackend:
             )
 
         # Support both DSN and individual parameters
+        ssl_kwargs = _postgres_ssl_kwargs(config)
         if "dsn" in config:
-            return PostgresStorageBackend(dsn=config["dsn"])
+            return PostgresStorageBackend(dsn=config["dsn"], **ssl_kwargs)
         else:
             return PostgresStorageBackend(
                 host=config.get("host", "localhost"),
@@ -295,6 +304,7 @@ def _create_storage_backend(config: dict[str, Any] | None) -> StorageBackend:
                 user=config.get("user", "pyworkflow"),
                 password=config.get("password", ""),
                 database=config.get("database", "pyworkflow"),
+                **ssl_kwargs,
             )
 
     elif storage_type == "citus":
@@ -306,8 +316,9 @@ def _create_storage_backend(config: dict[str, Any] | None) -> StorageBackend:
             )
 
         # Support both DSN and individual parameters
+        ssl_kwargs = _postgres_ssl_kwargs(config)
         if "dsn" in config:
-            return CitusStorageBackend(dsn=config["dsn"])
+            return CitusStorageBackend(dsn=config["dsn"], **ssl_kwargs)
         else:
             return CitusStorageBackend(
                 host=config.get("host", "localhost"),
@@ -315,6 +326,7 @@ def _create_storage_backend(config: dict[str, Any] | None) -> StorageBackend:
                 user=config.get("user", "pyworkflow"),
                 password=config.get("password", ""),
                 database=config.get("database", "pyworkflow"),
+                **ssl_kwargs,
             )
 
     elif storage_type == "dynamodb":

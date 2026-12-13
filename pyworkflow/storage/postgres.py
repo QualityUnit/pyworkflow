@@ -17,15 +17,24 @@ import asyncio
 import contextlib
 import json
 import os
+import ssl
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import asyncpg
 from loguru import logger
 
 from pyworkflow.engine.events import Event, EventType
 from pyworkflow.storage.base import UNSCOPED_STREAM_RUN_ID as _UNSCOPED_STREAM_RUN_ID
-from pyworkflow.storage.base import StorageBackend, scope_from_storage
+from pyworkflow.storage.base import (
+    StorageBackend,
+    clamp_list_page,
+    escape_like,
+    require_hook_run_id,
+    scope_from_storage,
+    warn_hook_lookup_without_run_id,
+)
 from pyworkflow.storage.migrations import Migration, MigrationRegistry, MigrationRunner
 from pyworkflow.storage.schemas import (
     Hook,
@@ -260,6 +269,10 @@ class PostgresMigrationRunner(MigrationRunner):
             )
 
 
+# TLS modes accepted for ``sslmode`` (libpq names).
+_SSL_MODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+
+
 class PostgresStorageBackend(StorageBackend):
     """
     PostgreSQL storage backend using asyncpg for async operations.
@@ -280,6 +293,8 @@ class PostgresStorageBackend(StorageBackend):
         max_pool_size: int | None = None,
         max_inactive_connection_lifetime: float | None = None,
         command_timeout: float | None = None,
+        sslmode: str | None = None,
+        sslrootcert: str | None = None,
     ):
         """
         Initialize PostgreSQL storage backend.
@@ -298,6 +313,15 @@ class PostgresStorageBackend(StorageBackend):
                                               Defaults to env var PYWORKFLOW_POSTGRES_MAX_INACTIVE_LIFETIME or 1800s (30 min).
             command_timeout: Default timeout (seconds) for queries. None for no timeout.
                             Defaults to env var PYWORKFLOW_POSTGRES_COMMAND_TIMEOUT or 60s.
+            sslmode: TLS mode, as in libpq: disable, allow, prefer, require, verify-ca or
+                     verify-full. Defaults to env var PYWORKFLOW_POSTGRES_SSLMODE; if neither
+                     is set, asyncpg's default applies (PGSSLMODE, else "prefer", which
+                     does not verify the server and falls back to plaintext). Use
+                     verify-full for connections over untrusted networks. Overrides an
+                     sslmode given in the dsn.
+            sslrootcert: CA certificate file used to verify the server (with sslmode
+                     require, verify-ca or verify-full; defaults to verify-full when
+                     sslmode is unset). Defaults to env var PYWORKFLOW_POSTGRES_SSLROOTCERT.
         """
         self.dsn = dsn
         self.host = host
@@ -326,17 +350,66 @@ class PostgresStorageBackend(StorageBackend):
             )
         )
 
+        self.sslmode = sslmode or os.getenv("PYWORKFLOW_POSTGRES_SSLMODE") or None
+        self.sslrootcert = sslrootcert or os.getenv("PYWORKFLOW_POSTGRES_SSLROOTCERT") or None
+        if self.sslmode is not None and self.sslmode not in _SSL_MODES:
+            raise ValueError(f"sslmode must be one of: {', '.join(_SSL_MODES)}")
+        if self.sslrootcert and self.sslmode in ("disable", "allow", "prefer"):
+            raise ValueError("sslrootcert requires sslmode require, verify-ca or verify-full")
+
         self._pool: asyncpg.Pool | None = None
         self._pool_loop_id: int | None = None  # Track which loop the pool was created on
         self._initialized = False
 
     def _build_dsn(self) -> str:
-        """Build DSN from individual parameters."""
+        """Build DSN from individual parameters, URL-encoding each of them.
+
+        ``connect()`` passes the parameters to asyncpg directly; this is for
+        callers that need a URL.
+        """
+        user = quote(str(self.user), safe="")
+        host = f"[{self.host}]" if ":" in str(self.host) else quote(str(self.host), safe="")
+        database = quote(str(self.database), safe="")
         if self.password:
-            return (
-                f"postgresql://{self.user}:{self.password}@{self.host}:{self.port}/{self.database}"
-            )
-        return f"postgresql://{self.user}@{self.host}:{self.port}/{self.database}"
+            password = quote(str(self.password), safe="")
+            return f"postgresql://{user}:{password}@{host}:{self.port}/{database}"
+        return f"postgresql://{user}@{host}:{self.port}/{database}"
+
+    def _connect_kwargs(self) -> dict[str, Any]:
+        """Connection arguments for asyncpg.
+
+        Without a dsn, the parts are passed as separate arguments, so no
+        character in them (``@``, ``/``, ``#``, ``?``, ...) changes how the
+        others are parsed.
+        """
+        kwargs: dict[str, Any]
+        if self.dsn:
+            kwargs = {"dsn": self.dsn}
+        else:
+            kwargs = {
+                "host": self.host,
+                "port": self.port,
+                "user": self.user,
+                "password": self.password or None,
+                "database": self.database,
+            }
+        ssl_option = self._ssl_option()
+        if ssl_option is not None:
+            kwargs["ssl"] = ssl_option
+        return kwargs
+
+    def _ssl_option(self) -> str | ssl.SSLContext | None:
+        """The ``ssl`` argument for asyncpg, or None for asyncpg's default."""
+        if not self.sslrootcert:
+            return self.sslmode
+        # A CA file: verify the server certificate against it (as libpq does
+        # for "require" with a root certificate), and its host name unless
+        # verify-ca was asked for.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = self.sslmode in (None, "verify-full")
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_verify_locations(cafile=self.sslrootcert)
+        return context
 
     async def connect(self) -> None:
         """Initialize connection pool and create tables if needed.
@@ -357,7 +430,7 @@ class PostgresStorageBackend(StorageBackend):
 
         if self._pool is None:
             self._pool = await asyncpg.create_pool(
-                dsn=self.dsn or self._build_dsn(),
+                **self._connect_kwargs(),
                 min_size=self.min_pool_size,
                 max_size=self.max_pool_size,
                 max_inactive_connection_lifetime=self.max_inactive_connection_lifetime,
@@ -876,6 +949,7 @@ class PostgresStorageBackend(StorageBackend):
         (input_args, input_kwargs, result, metadata) are NOT fetched and carry placeholder
         defaults. Use get_run() when the full payload is required. See issue #482.
         """
+        limit, _ = clamp_list_page(limit)
         pool = await self._get_pool()
 
         conditions = []
@@ -894,10 +968,12 @@ class PostgresStorageBackend(StorageBackend):
             param_idx += 1
 
         if query:
+            # Case-insensitive, with the user's % and _ matched literally
             conditions.append(
-                f"(workflow_name LIKE ${param_idx} OR input_kwargs LIKE ${param_idx + 1})"
+                f"(workflow_name ILIKE ${param_idx} ESCAPE '!' "
+                f"OR input_kwargs ILIKE ${param_idx + 1} ESCAPE '!')"
             )
-            search_param = f"%{query}%"
+            search_param = f"%{escape_like(query)}%"
             params.extend([search_param, search_param])
             param_idx += 2
 
@@ -1210,7 +1286,8 @@ class PostgresStorageBackend(StorageBackend):
                     hook_id,
                 )
             else:
-                # Fallback: find any hook with this ID (may return wrong one if duplicates)
+                # Deprecated: any run's hook with this id
+                warn_hook_lookup_without_run_id()
                 row = await conn.fetchrow("SELECT * FROM hooks WHERE hook_id = $1", hook_id)
 
         if not row:
@@ -1238,6 +1315,7 @@ class PostgresStorageBackend(StorageBackend):
         run_id: str | None = None,
     ) -> None:
         """Update hook status and optionally payload."""
+        run_id = require_hook_run_id(run_id, "update_hook_status")
         pool = await self._get_pool()
 
         updates = ["status = $1"]
@@ -1254,20 +1332,13 @@ class PostgresStorageBackend(StorageBackend):
             params.append(datetime.now(UTC))
             param_idx += 1
 
+        params.append(run_id)
+        params.append(hook_id)
         async with pool.acquire() as conn:
-            if run_id:
-                params.append(run_id)
-                params.append(hook_id)
-                await conn.execute(
-                    f"UPDATE hooks SET {', '.join(updates)} WHERE run_id = ${param_idx} AND hook_id = ${param_idx + 1}",
-                    *params,
-                )
-            else:
-                params.append(hook_id)
-                await conn.execute(
-                    f"UPDATE hooks SET {', '.join(updates)} WHERE hook_id = ${param_idx}",
-                    *params,
-                )
+            await conn.execute(
+                f"UPDATE hooks SET {', '.join(updates)} WHERE run_id = ${param_idx} AND hook_id = ${param_idx + 1}",
+                *params,
+            )
 
     async def list_hooks(
         self,
@@ -1277,6 +1348,7 @@ class PostgresStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Hook]:
         """List hooks with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         pool = await self._get_pool()
 
         conditions = []
@@ -1618,6 +1690,7 @@ class PostgresStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Schedule]:
         """List schedules with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         pool = await self._get_pool()
 
         conditions = []

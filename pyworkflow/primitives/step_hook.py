@@ -315,7 +315,7 @@ async def step_hook(
                 create_hook_expired_event(run_id=ctx.run_id, hook_id=hook_id)
             )
             try:
-                await storage.update_hook_status(hook_id, HookStatus.EXPIRED)
+                await storage.update_hook_status(hook_id, HookStatus.EXPIRED, run_id=ctx.run_id)
             except Exception:
                 # Best-effort: the HOOK_EXPIRED event is authoritative for replay;
                 # a failed status update must not fail the step.

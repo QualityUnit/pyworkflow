@@ -257,6 +257,22 @@ def test_search_stops_at_directory_writable_by_others(tmp_path):
         shared.chmod(0o755)
 
 
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX ownership")
+def test_group_writable_directory_is_trusted_only_for_own_private_group(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    (shared / ".git").mkdir(parents=True)
+    start = shared / "proj"
+    start.mkdir()
+    shared.chmod(0o775)
+    # The user's own directory with their primary group (umask 002 setups)
+    assert is_trusted_path(shared)
+    assert project_search_dirs(start) == [start, shared]
+    # A group-writable directory of another group: other members could write
+    monkeypatch.setattr(os, "getgid", lambda: os.stat(shared).st_gid + 1)
+    assert not is_trusted_path(shared)
+    assert project_search_dirs(start) == [start]
+
+
 def test_ancestor_config_from_outside_project_is_ignored(project, tmp_path):
     """The audit's reproduction: a config planted above the user's own project."""
     # `project` is tmp_path/work; make it a project and plant files above it.

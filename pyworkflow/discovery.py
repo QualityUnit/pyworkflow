@@ -33,11 +33,11 @@ def is_trusted_path(path: Path) -> bool:
     """
     Return True if ``path`` may be trusted to hold the user's project files.
 
-    A path is trusted when it is owned by the current user or by root and is not
-    writable by other users. Such a path cannot have been planted by another
-    local user. Group write access is allowed: many systems give each user a
-    private group and a umask of 002. Always True where ownership is not
-    available (Windows).
+    A path is trusted when it is owned by the current user or by root and no
+    other user can write to it, so another local user cannot have planted it.
+    Group write access is accepted only on the user's own path whose group is
+    the user's primary group: many systems give each user a private group and
+    a umask of 002. Always True where ownership is not available (Windows).
     """
     if not hasattr(os, "getuid"):
         return True
@@ -45,9 +45,14 @@ def is_trusted_path(path: Path) -> bool:
         st = path.stat()
     except OSError:
         return False
-    if st.st_uid not in (os.getuid(), 0):
+    uid = os.getuid()
+    if st.st_uid not in (uid, 0):
         return False
-    return not st.st_mode & stat.S_IWOTH
+    if st.st_mode & stat.S_IWOTH:
+        return False
+    if st.st_mode & stat.S_IWGRP:
+        return st.st_uid == uid and st.st_gid == os.getgid()
+    return True
 
 
 def _home_dir() -> Path | None:

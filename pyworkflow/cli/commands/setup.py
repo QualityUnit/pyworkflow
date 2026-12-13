@@ -30,12 +30,15 @@ from pyworkflow.cli.utils.docker_manager import (
     REDIS_PASSWORD_VAR,
     check_docker_available,
     check_service_health,
+    compose_backup_path,
+    compose_file_differs,
     generate_cassandra_docker_compose_content,
     generate_docker_compose_content,
     generate_mysql_docker_compose_content,
     generate_postgres_docker_compose_content,
     run_docker_command,
     stack_secret_vars,
+    storage_mount_source,
     write_docker_compose,
 )
 from pyworkflow.cli.utils.env_file import (
@@ -55,6 +58,12 @@ from pyworkflow.cli.utils.interactive import (
 )
 
 _GENERATE_HINT = "(leave empty to generate a random one)"
+
+#: Storage types that setup can configure (same as the --storage option).
+SETUP_STORAGE_TYPES = ("file", "memory", "sqlite", "postgres", "mysql", "dynamodb", "cassandra")
+
+#: Runtimes that setup can configure.
+SETUP_RUNTIMES = ("local", "celery")
 
 #: Database password that earlier versions of `pyworkflow setup` used by default.
 _LEGACY_DEFAULT_PASSWORD = "pyworkflow"
@@ -112,13 +121,26 @@ def _flatten_yaml_config(nested_config: dict) -> dict:
             "result_backend": "..."
         }
     """
-    storage = nested_config.get("storage", {})
-    celery = nested_config.get("celery", {})
+    storage = nested_config.get("storage") or {}
+    celery = nested_config.get("celery") or {}
+    if not isinstance(storage, dict) or not isinstance(celery, dict):
+        raise ValueError("'storage' and 'celery' in the config must be mappings")
     storage_type = storage.get("type", "file")
+    if storage_type not in SETUP_STORAGE_TYPES:
+        raise ValueError(
+            f"Unsupported storage type in the config: {storage_type!r}. "
+            f"Expected one of: {', '.join(SETUP_STORAGE_TYPES)}"
+        )
+    runtime = nested_config.get("runtime", "celery")
+    if runtime not in SETUP_RUNTIMES:
+        raise ValueError(
+            f"Unsupported runtime in the config: {runtime!r}. "
+            f"Expected one of: {', '.join(SETUP_RUNTIMES)}"
+        )
 
     flat = {
         "module": nested_config.get("module"),
-        "runtime": nested_config.get("runtime", "celery"),
+        "runtime": runtime,
         "storage_type": storage_type,
         "storage_path": storage.get("base_path") or storage.get("path"),
         "broker_url": celery.get("broker", "redis://localhost:6379/0"),
@@ -260,14 +282,21 @@ def _run_setup(
     if existing_config and not non_interactive:
         print_info(f"\nFound existing config: {existing_config}")
 
-        choice = select(
-            "What would you like to do?",
-            choices=[
-                {"name": "Use existing configuration", "value": "use"},
-                {"name": "View configuration first", "value": "view"},
-                {"name": "Create new configuration", "value": "new"},
-            ],
-        )
+        choices = [
+            {"name": "Use existing configuration", "value": "use"},
+            {"name": "View configuration first", "value": "view"},
+            {"name": "Create new configuration", "value": "new"},
+        ]
+        if existing_config.parent != config_path.parent:
+            # A config from a parent directory may not belong to this project:
+            # don't make using it the default.
+            print_warning(
+                "  This config is in a parent directory, not in the current one. "
+                "Only use it if you trust it."
+            )
+            choices = [choices[2], choices[1], choices[0]]
+
+        choice = select("What would you like to do?", choices=choices)
 
         if choice == "use":
             config_data = _flatten_yaml_config(load_yaml_config(existing_config))
@@ -294,6 +323,11 @@ def _run_setup(
             storage_path_override=storage_path_override,
         )
 
+    if not skip_docker and config_data["storage_type"] in ("file", "sqlite"):
+        # Fail before writing anything if the dashboard would have to mount a
+        # directory outside the project.
+        storage_mount_source(config_data["storage_type"], config_data.get("storage_path"))
+
     # 5. Display summary
     print_info("")
     # Convert flat config_data to nested structure for display
@@ -316,6 +350,9 @@ def _run_setup(
         if not confirm("\nProceed with this configuration?"):
             print_warning("Setup cancelled")
             raise click.Abort()
+
+    if not skip_docker:
+        _confirm_compose_replacement(config_data, non_interactive=non_interactive)
 
     # 6. Credentials for the Docker stack, then the configuration file
     print_info("\nGenerating configuration...")
@@ -759,6 +796,48 @@ def _run_interactive_configuration(
     return config_data
 
 
+def _generate_compose_content(config_data: dict[str, str]) -> str:
+    """Build the docker-compose.yml content for the configured storage backend."""
+    storage_type = config_data["storage_type"]
+    if storage_type == "postgres":
+        return generate_postgres_docker_compose_content(
+            postgres_host="postgres",
+            postgres_port=int(config_data.get("postgres_port", "5432")),
+            postgres_user=config_data.get("postgres_user", "pyworkflow"),
+            postgres_database=config_data.get("postgres_database", "pyworkflow"),
+        )
+    elif storage_type == "cassandra":
+        return generate_cassandra_docker_compose_content(
+            cassandra_host="cassandra",
+            cassandra_port=int(config_data.get("cassandra_port", "9042")),
+            cassandra_keyspace=config_data.get("cassandra_keyspace", "pyworkflow"),
+            cassandra_user=config_data.get("cassandra_user"),
+        )
+    elif storage_type == "mysql":
+        return generate_mysql_docker_compose_content(
+            mysql_host="mysql",
+            mysql_port=int(config_data.get("mysql_port", "3306")),
+            mysql_user=config_data.get("mysql_user", "pyworkflow"),
+            mysql_database=config_data.get("mysql_database", "pyworkflow"),
+        )
+    return generate_docker_compose_content(
+        storage_type=storage_type,
+        storage_path=config_data.get("storage_path"),
+    )
+
+
+def _confirm_compose_replacement(config_data: dict[str, str], non_interactive: bool) -> None:
+    """Ask before replacing a docker-compose.yml that setup did not just write."""
+    compose_path = Path.cwd() / "docker-compose.yml"
+    if not compose_file_differs(_generate_compose_content(config_data), compose_path):
+        return
+    backup_name = compose_backup_path(compose_path).name
+    print_warning(f"{compose_path.name} already exists and will be replaced")
+    print_info(f"  The current file will be kept as {backup_name}")
+    if not non_interactive and not confirm(f"Replace {compose_path.name}?", default=True):
+        raise click.Abort()
+
+
 def _setup_docker_infrastructure(
     config_data: dict[str, str],
     non_interactive: bool,
@@ -773,36 +852,12 @@ def _setup_docker_infrastructure(
     # Generate docker-compose.yml based on storage type
     print_info("  Generating docker-compose.yml...")
     storage_type = config_data["storage_type"]
-
-    if storage_type == "postgres":
-        compose_content = generate_postgres_docker_compose_content(
-            postgres_host="postgres",
-            postgres_port=int(config_data.get("postgres_port", "5432")),
-            postgres_user=config_data.get("postgres_user", "pyworkflow"),
-            postgres_database=config_data.get("postgres_database", "pyworkflow"),
-        )
-    elif storage_type == "cassandra":
-        compose_content = generate_cassandra_docker_compose_content(
-            cassandra_host="cassandra",
-            cassandra_port=int(config_data.get("cassandra_port", "9042")),
-            cassandra_keyspace=config_data.get("cassandra_keyspace", "pyworkflow"),
-            cassandra_user=config_data.get("cassandra_user"),
-        )
-    elif storage_type == "mysql":
-        compose_content = generate_mysql_docker_compose_content(
-            mysql_host="mysql",
-            mysql_port=int(config_data.get("mysql_port", "3306")),
-            mysql_user=config_data.get("mysql_user", "pyworkflow"),
-            mysql_database=config_data.get("mysql_database", "pyworkflow"),
-        )
-    else:
-        compose_content = generate_docker_compose_content(
-            storage_type=storage_type,
-            storage_path=config_data.get("storage_path"),
-        )
+    compose_content = _generate_compose_content(config_data)
 
     compose_path = Path.cwd() / "docker-compose.yml"
-    write_docker_compose(compose_content, compose_path)
+    backup_path = write_docker_compose(compose_content, compose_path)
+    if backup_path:
+        print_info(f"  Previous file saved as: {backup_path}")
     print_success(f"  Created: {compose_path}")
 
     # Pull images

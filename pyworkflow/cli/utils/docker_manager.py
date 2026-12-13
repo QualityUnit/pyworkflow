@@ -5,15 +5,22 @@ This module provides functions for managing Docker Compose services,
 generating docker-compose.yml files, and checking service health.
 """
 
+import os
 import shutil
 import socket
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import httpx
 import yaml
+
+from pyworkflow.cli.utils.config_generator import write_private_file
+
+#: Storage types that generate_docker_compose_content() can build a stack for.
+#: postgres, mysql and cassandra have their own generators.
+COMPOSE_STORAGE_TYPES = ("file", "sqlite", "memory", "dynamodb")
 
 
 def check_docker_available() -> tuple[bool, str | None]:
@@ -241,6 +248,67 @@ def _dashboard_services(
     return {"dashboard-backend": backend, "dashboard-frontend": frontend}
 
 
+def storage_mount_source(
+    storage_type: str,
+    storage_path: str | None,
+    project_dir: Path | None = None,
+) -> str:
+    """
+    Return the host directory to bind-mount into the dashboard for file/sqlite storage.
+
+    The directory must be inside the project: a relative path that does not
+    leave ``project_dir`` (default: the current directory), also after
+    following symbolic links. The dashboard container must not get access to
+    other host directories.
+
+    Args:
+        storage_type: Storage backend type
+        storage_path: ``storage.base_path`` from the config (a file for sqlite)
+        project_dir: Directory that holds docker-compose.yml
+
+    Returns:
+        A ``./``-prefixed relative path for the compose file
+
+    Raises:
+        ValueError: If the path is absolute, starts with ``~``, contains
+            control characters, or points outside the project.
+    """
+    if not storage_path:
+        return "./pyworkflow_data"
+
+    def outside(reason: str) -> ValueError:
+        return ValueError(
+            f"Storage path {storage_path!r} {reason}. The Docker dashboard can only mount a "
+            "storage directory inside the project: use a relative path such as "
+            "./pyworkflow_data, or run setup with --skip-docker."
+        )
+
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in storage_path):
+        raise outside("contains control characters")
+    if storage_path.startswith("~"):
+        raise outside("starts with ~")
+    if PurePosixPath(storage_path).is_absolute() or PureWindowsPath(storage_path).is_absolute():
+        raise outside("is absolute")
+    if PureWindowsPath(storage_path).drive:
+        raise outside("names a drive")
+
+    # For SQLite, storage_path is a file (e.g. ./pyworkflow_data/pyworkflow.db):
+    # mount its directory.
+    path_obj = PurePosixPath(storage_path.replace("\\", "/"))
+    if storage_type == "sqlite" and path_obj.suffix == ".db":
+        path_obj = path_obj.parent
+
+    normalized = os.path.normpath(str(path_obj))
+    if normalized == ".." or normalized.startswith("../"):
+        raise outside("leaves the project directory")
+
+    base = (Path.cwd() if project_dir is None else project_dir).resolve()
+    if not (base / normalized).resolve().is_relative_to(base):
+        raise outside("leaves the project directory through a symbolic link")
+
+    return "." if normalized == "." else f"./{normalized}"
+
+
 def _render_compose(services: dict[str, Any], volumes: list[str]) -> str:
     document = {
         "services": services,
@@ -263,11 +331,16 @@ def generate_docker_compose_content(
 
     Args:
         storage_type: Storage backend type ("sqlite", "file", "memory", "dynamodb")
-        storage_path: Path to storage (for file/sqlite backends)
+        storage_path: Path to storage (for file/sqlite backends), relative and
+            inside the current directory (see :func:`storage_mount_source`)
         dynamodb_endpoint_url: Optional local DynamoDB endpoint URL
 
     Returns:
         docker-compose.yml content as string
+
+    Raises:
+        ValueError: If ``storage_type`` is not supported or ``storage_path``
+            points outside the project.
 
     Example:
         >>> compose_content = generate_docker_compose_content(
@@ -275,21 +348,13 @@ def generate_docker_compose_content(
         ...     storage_path="./pyworkflow_data/pyworkflow.db"
         ... )
     """
-    # Normalize storage path - extract directory for volume mapping
-    if not storage_path:
-        volume_mapping = "./pyworkflow_data"
-    else:
-        # For SQLite, storage_path is a file (e.g., ./pyworkflow_data/pyworkflow.db)
-        # We need to mount the directory, not the file
-        path_obj = Path(storage_path)
-        if storage_type == "sqlite" and path_obj.suffix == ".db":
-            volume_mapping = str(path_obj.parent)
-        else:
-            volume_mapping = storage_path
-
-    # Ensure volume_mapping is a proper path (starts with ./ or / for bind mount)
-    if not volume_mapping.startswith(("./", "/", "~")):
-        volume_mapping = f"./{volume_mapping}"
+    if storage_type not in COMPOSE_STORAGE_TYPES:
+        raise ValueError(
+            f"Unsupported storage type for the Docker stack: {storage_type!r}. "
+            f"Expected one of: {', '.join(COMPOSE_STORAGE_TYPES)}"
+        )
+    # Bind-mount source for the dashboard's storage directory (inside the project)
+    volume_mapping = storage_mount_source(storage_type, storage_path)
 
     services: dict[str, Any] = {"redis": _redis_service()}
     dashboard_depends: dict[str, Any] = {}
@@ -532,19 +597,57 @@ def generate_mysql_docker_compose_content(
     return _render_compose(services, ["mysql_data", "redis_data"])
 
 
-def write_docker_compose(content: str, path: Path) -> None:
+def compose_backup_path(path: Path) -> Path:
+    """Where :func:`write_docker_compose` keeps the previous file."""
+    return path.with_name(path.name + ".backup")
+
+
+def compose_file_differs(content: str, path: Path) -> bool:
+    """True if ``path`` exists (or is a symlink) and does not already hold ``content``."""
+    if path.is_symlink():
+        return True
+    if not path.exists():
+        return False
+    try:
+        return path.read_text() != content
+    except (OSError, UnicodeDecodeError):
+        return True
+
+
+def write_docker_compose(content: str, path: Path) -> Path | None:
     """
     Write docker-compose.yml to file.
+
+    An existing file with different content is first copied to
+    ``<name>.backup``. Both files are written with mode 0600 and never through
+    a symbolic link. Ask the user before calling this if the file exists
+    (see :func:`compose_file_differs`).
 
     Args:
         content: docker-compose.yml content
         path: Target file path
 
+    Returns:
+        Path of the backup, or None if there was nothing to back up
+
+    Raises:
+        ValueError: If ``path`` or the backup path is a symbolic link.
+
     Example:
         >>> compose_content = generate_docker_compose_content("sqlite")
         >>> write_docker_compose(compose_content, Path("./docker-compose.yml"))
     """
-    path.write_text(content)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write through a symbolic link: {path}")
+    backup_path = None
+    if path.exists():
+        previous = path.read_text()
+        if previous == content:
+            return None
+        backup_path = compose_backup_path(path)
+        write_private_file(backup_path, previous)
+    write_private_file(path, content)
+    return backup_path
 
 
 def get_docker_compose_command() -> list[str]:

@@ -6,18 +6,33 @@ from typing import Any
 
 from loguru import logger
 
+from pyworkflow.discovery import is_trusted_path, project_search_dirs
+
+
+def _usable_config_file(config_path: Path, *, in_cwd: bool) -> bool:
+    """A config file above the current directory must not belong to another user."""
+    if not config_path.is_file():
+        return False
+    if in_cwd or is_trusted_path(config_path):
+        return True
+    logger.warning(f"Ignoring {config_path}: it is owned or writable by another user")
+    return False
+
 
 def find_config_file() -> Path | None:
     """
-    Find configuration file in current directory or parents.
+    Find configuration file in the current directory or the project root.
 
     Searches for configuration files in this order:
     1. pyworkflow.toml
     2. .pyworkflow.toml
     3. pyproject.toml (with [tool.pyworkflow] section)
 
-    The search starts in the current directory and walks up the directory
-    tree until a config file is found or the root is reached.
+    The search starts in the current directory and goes up to the nearest
+    project root, never leaving the home directory or entering a directory
+    that another user can write to (see
+    :func:`pyworkflow.discovery.project_search_dirs`). A config file above
+    the current directory is skipped if another user owns it or can write it.
 
     Returns:
         Path to config file if found, None otherwise
@@ -29,18 +44,19 @@ def find_config_file() -> Path | None:
     """
     current = Path.cwd()
 
-    # Walk up the directory tree
-    for path in [current] + list(current.parents):
+    for path in project_search_dirs(current):
+        in_cwd = path == current
+
         # Check for dedicated pyworkflow config files
         for name in ["pyworkflow.toml", ".pyworkflow.toml"]:
             config_path = path / name
-            if config_path.exists():
+            if _usable_config_file(config_path, in_cwd=in_cwd):
                 logger.debug(f"Found config file: {config_path}")
                 return config_path
 
         # Check for pyproject.toml with [tool.pyworkflow] section
         pyproject = path / "pyproject.toml"
-        if pyproject.exists():
+        if _usable_config_file(pyproject, in_cwd=in_cwd):
             try:
                 with open(pyproject, "rb") as f:
                     data = tomllib.load(f)

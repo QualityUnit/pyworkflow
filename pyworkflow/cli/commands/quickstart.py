@@ -13,12 +13,15 @@ from pyworkflow.cli.output.formatters import (
 )
 from pyworkflow.cli.utils.config_generator import (
     generate_yaml_config,
+    write_file_nofollow,
     write_yaml_config,
 )
 from pyworkflow.cli.utils.docker_manager import (
     REDIS_PASSWORD_VAR,
     check_docker_available,
     check_service_health,
+    compose_backup_path,
+    compose_file_differs,
     generate_docker_compose_content,
     local_redis_url,
     run_docker_command,
@@ -188,6 +191,11 @@ def _check_sqlite_available() -> bool:
     type=click.Choice(["sqlite", "file"], case_sensitive=False),
     help="Storage backend type",
 )
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Replace existing project files without asking (a config backup is kept)",
+)
 @click.pass_context
 def quickstart(
     ctx: click.Context,
@@ -195,6 +203,7 @@ def quickstart(
     skip_docker: bool,
     template: str,
     storage: str | None,
+    force: bool,
 ) -> None:
     """
     Create a new PyWorkflow project with sample workflows.
@@ -214,6 +223,9 @@ def quickstart(
 
         # Without Docker
         $ pyworkflow quickstart --skip-docker
+
+    Existing files are never replaced without asking; with --non-interactive,
+    quickstart stops instead, unless --force is given.
     """
     try:
         _run_quickstart(
@@ -222,6 +234,7 @@ def quickstart(
             skip_docker=skip_docker,
             template=template,
             storage_override=storage,
+            force=force,
         )
     except click.Abort:
         print_warning("\nQuickstart cancelled by user")
@@ -239,6 +252,7 @@ def _run_quickstart(
     skip_docker: bool,
     template: str,
     storage_override: str | None,
+    force: bool = False,
 ) -> None:
     """Main quickstart workflow."""
     # 1. Welcome banner
@@ -249,18 +263,27 @@ def _run_quickstart(
     workflows_dir = cwd / "workflows"
     config_path = cwd / "pyworkflow.config.yaml"
 
-    if workflows_dir.exists():
+    existing_templates = [
+        path for path in _template_paths(workflows_dir) if path.exists() or path.is_symlink()
+    ]
+    if existing_templates:
         print_warning(f"Directory already exists: {workflows_dir}")
-        if not non_interactive:
-            if not confirm("Overwrite existing workflows directory?", default=False):
-                raise click.Abort()
+        _confirm_replace(
+            "Overwrite existing workflows directory?",
+            [path.relative_to(cwd) for path in existing_templates],
+            non_interactive=non_interactive,
+            force=force,
+        )
         print_info("")
 
-    if config_path.exists():
+    if config_path.exists() or config_path.is_symlink():
         print_warning(f"Config already exists: {config_path}")
-        if not non_interactive:
-            if not confirm("Overwrite existing config?", default=False):
-                raise click.Abort()
+        _confirm_replace(
+            "Overwrite existing config? (a backup is kept)",
+            [config_path.relative_to(cwd)],
+            non_interactive=non_interactive,
+            force=force,
+        )
         print_info("")
 
     # 3. Template selection (currently only basic)
@@ -317,12 +340,24 @@ def _run_quickstart(
             print_info("")
             start_docker = confirm("Start Docker services (Redis + Dashboard)?", default=True)
 
-    # 6. Generate config (credentials first, so a declined .env change leaves
-    # the project untouched)
     storage_path = (
         "pyworkflow_data/pyworkflow.db" if storage_type == "sqlite" else "pyworkflow_data"
     )
+    compose_path = cwd / "docker-compose.yml"
+    if start_docker and compose_file_differs(
+        generate_docker_compose_content(storage_type=storage_type, storage_path=storage_path),
+        compose_path,
+    ):
+        print_warning(f"{compose_path.name} already exists")
+        _confirm_replace(
+            f"Replace it? The current file is kept as {compose_backup_path(compose_path).name}.",
+            [compose_path.relative_to(cwd)],
+            non_interactive=non_interactive,
+            force=force,
+        )
 
+    # 6. Generate config (credentials first, so a declined .env change leaves
+    # the project untouched)
     broker_url = "redis://localhost:6379/0"
     result_backend = "redis://localhost:6379/1"
     if start_docker:
@@ -380,20 +415,50 @@ def _print_welcome() -> None:
     print_info("")
 
 
-def _create_project_files(cwd: Path, template: str) -> None:
-    """Create project structure based on template."""
-    workflows_dir = cwd / "workflows"
-    workflows_dir.mkdir(exist_ok=True)
-
-    # Write template files
-    files = {
+def _template_files(workflows_dir: Path) -> dict[Path, str]:
+    """Files that the template writes, with their content."""
+    return {
         workflows_dir / "__init__.py": WORKFLOWS_INIT_TEMPLATE,
         workflows_dir / "orders.py": ORDERS_WORKFLOW_TEMPLATE,
         workflows_dir / "notifications.py": NOTIFICATIONS_WORKFLOW_TEMPLATE,
     }
 
-    for file_path, content in files.items():
-        file_path.write_text(content)
+
+def _template_paths(workflows_dir: Path) -> list[Path]:
+    return list(_template_files(workflows_dir))
+
+
+def _confirm_replace(
+    question: str,
+    paths: list[Path],
+    *,
+    non_interactive: bool,
+    force: bool,
+) -> None:
+    """Ask before replacing existing files; in non-interactive mode require --force."""
+    if force:
+        return
+    if non_interactive:
+        print_error(
+            "Refusing to replace existing files in non-interactive mode: "
+            f"{', '.join(str(path) for path in paths)}"
+        )
+        print_info("Move them away or run again with --force to replace them.")
+        raise click.Abort()
+    if not confirm(question, default=False):
+        raise click.Abort()
+
+
+def _create_project_files(cwd: Path, template: str) -> None:
+    """Create project structure based on template."""
+    workflows_dir = cwd / "workflows"
+    if workflows_dir.is_symlink():
+        raise ValueError(f"Refusing to write through a symbolic link: {workflows_dir}")
+    workflows_dir.mkdir(exist_ok=True)
+
+    # Write template files (never through a symlink planted in the directory)
+    for file_path, content in _template_files(workflows_dir).items():
+        write_file_nofollow(file_path, content)
         print_success(f"  Created: {file_path.relative_to(cwd)}")
 
 
@@ -416,7 +481,9 @@ def _setup_docker(
     )
 
     compose_path = cwd / "docker-compose.yml"
-    write_docker_compose(compose_content, compose_path)
+    backup_path = write_docker_compose(compose_content, compose_path)
+    if backup_path:
+        print_info(f"  Previous file saved as: {backup_path.name}")
     print_success(f"  Created: {compose_path.name}")
 
     # Pull images

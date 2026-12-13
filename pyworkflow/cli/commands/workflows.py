@@ -30,6 +30,7 @@ from pyworkflow.cli.output.formatters import (
     print_warning,
     show_cursor,
 )
+from pyworkflow.cli.output.sanitize import sanitize, sanitize_line
 from pyworkflow.cli.output.styles import (
     DIM,
     PYWORKFLOW_STYLE,
@@ -439,7 +440,7 @@ class SpinnerDisplay:
     """ANSI-based spinner display for watch mode."""
 
     def __init__(self, message: str = "Running", detail_mode: bool = False):
-        self.message = message
+        self.message = sanitize_line(message)
         self.running = False
         self.frame_index = 0
         self.thread: threading.Thread | None = None
@@ -610,7 +611,7 @@ class SpinnerDisplay:
         if event.data:
             # Show step call signature for step events (full arguments)
             if "step_name" in event.data:
-                step_call = self._format_step_call_full(event.data)
+                step_call = sanitize_line(self._format_step_call_full(event.data))
                 lines.append(f"           {Colors.CYAN}{step_call}{RESET}")
 
             # Show result if present (for completed events) - no truncation
@@ -622,7 +623,8 @@ class SpinnerDisplay:
                     else result
                 )
                 # Handle multi-line results with proper indentation
-                result_lines = result_str.split("\n")
+                result_lines = [sanitize_line(rline) for rline in sanitize(result_str).split("\n")]
+                result_str = result_lines[0]
                 if len(result_lines) == 1:
                     lines.append(f"           {Colors.GREEN}result:{RESET} {result_str}")
                 else:
@@ -632,8 +634,10 @@ class SpinnerDisplay:
 
             # Show error if present - no truncation
             if "error" in event.data:
-                error_str = str(event.data["error"])
-                error_lines = error_str.split("\n")
+                error_lines = [
+                    sanitize_line(eline) for eline in sanitize(event.data["error"]).split("\n")
+                ]
+                error_str = error_lines[0]
                 if len(error_lines) == 1:
                     lines.append(f"           {Colors.RED}error:{RESET} {error_str}")
                 else:
@@ -645,8 +649,8 @@ class SpinnerDisplay:
             for key, value in event.data.items():
                 if key in ("step_name", "result", "error", "args", "kwargs"):
                     continue  # Already shown or handled
-                value_str = str(value)
-                lines.append(f"           {DIM}{key}:{RESET} {value_str}")
+                value_str = sanitize_line(value)
+                lines.append(f"           {DIM}{sanitize_line(key)}:{RESET} {value_str}")
 
         return lines
 
@@ -661,7 +665,7 @@ class SpinnerDisplay:
 
         # Show step call signature for step events
         if event.data and "step_name" in event.data:
-            step_call = self._format_step_call(event.data)
+            step_call = sanitize_line(self._format_step_call(event.data))
             lines.append(f"           {Colors.CYAN}{step_call}{RESET}")
 
         return lines
@@ -886,7 +890,7 @@ async def _watch_workflow(
 
     except Exception as e:
         spinner.stop()
-        print(f"\n{Colors.RED}Error watching workflow: {e}{RESET}")
+        print(f"\n{Colors.RED}Error watching workflow: {sanitize(e)}{RESET}")
         return RunStatus.FAILED
 
 
@@ -1207,7 +1211,7 @@ async def run_workflow(
             return
 
         # Watch mode (default) - poll and display events until completion
-        print(f"{DIM}Started workflow run: {run_id}{RESET}")
+        print(f"{DIM}Started workflow run: {sanitize_line(run_id)}{RESET}")
         print(f"{DIM}Watching for events... (Ctrl+C to stop watching){RESET}\n")
 
         # Wait a moment for initial events to be recorded
@@ -1231,14 +1235,14 @@ async def run_workflow(
             if run and run.result:
                 try:
                     result = json.loads(run.result)
-                    print(f"{DIM}Result:{RESET} {json.dumps(result, indent=2)}")
+                    print(f"{DIM}Result:{RESET} {sanitize(json.dumps(result, indent=2))}")
                 except json.JSONDecodeError:
-                    print(f"{DIM}Result:{RESET} {run.result}")
+                    print(f"{DIM}Result:{RESET} {sanitize(run.result)}")
         elif final_status == RunStatus.FAILED:
             print_error("Workflow failed")
             run = await pyworkflow.get_workflow_run(run_id, storage=storage)
             if run and run.error:
-                print(f"{Colors.RED}Error:{RESET} {run.error}")
+                print(f"{Colors.RED}Error:{RESET} {sanitize(run.error)}")
             raise click.Abort()
         elif final_status == RunStatus.CANCELLED:
             print_warning("Workflow was cancelled")

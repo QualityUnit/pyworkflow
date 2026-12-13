@@ -12,6 +12,7 @@ from pyworkflow.cli.output.formatters import (
     print_success,
     print_warning,
 )
+from pyworkflow.cli.output.sanitize import sanitize_line
 from pyworkflow.cli.utils.config_generator import mask_url_password
 
 
@@ -387,7 +388,7 @@ def worker_status(ctx: click.Context) -> None:
             format_json(workers)
         elif output == "plain":
             for w in workers:
-                print(f"{w['name']}: {w['status']}")
+                print(sanitize_line(f"{w['name']}: {w['status']}"))
         else:
             table_data = [
                 {

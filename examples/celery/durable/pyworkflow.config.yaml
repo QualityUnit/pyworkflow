@@ -1,6 +1,6 @@
 # PyWorkflow Configuration
 # Generated: 2025-12-27 11:44:23
-# Documentation: https://docs.pyworkflow.dev
+# Documentation: https://docs.harnext.dev
 
 module: workflows
 runtime: celery

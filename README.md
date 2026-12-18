@@ -650,6 +650,6 @@ Apache License 2.0 - See [LICENSE](LICENSE) file for details.
 
 ## Links
 
-- **Documentation**: https://docs.pyworkflow.dev
+- **Documentation**: https://docs.harnext.dev
 - **GitHub**: https://github.com/QualityUnit/pyworkflow
 - **Issues**: https://github.com/QualityUnit/pyworkflow/issues

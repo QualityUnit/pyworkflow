@@ -288,9 +288,8 @@ class MigrationRunner(ABC):
                 if baseline is not None:
                     # Fresh database: create the whole schema from the latest
                     # baseline instead of replaying every migration since v1.
-                    logger.info(
-                        f"MIGRATION: fresh database — applying baseline v{baseline.version}",
-                        runner=runner_name,
+                    logger.bind(runner=runner_name).info(
+                        f"MIGRATION: fresh database — applying baseline v{baseline.version}"
                     )
                     # Stamp the earlier versions first, highest first: from the
                     # first row on, MAX(version) is baseline - 1, so a process that

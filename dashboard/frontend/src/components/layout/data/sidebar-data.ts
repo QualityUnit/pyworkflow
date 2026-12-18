@@ -39,7 +39,7 @@ export const sidebarData: SidebarData = {
         },
         {
           title: 'Documentation',
-          url: 'https://docs.pyworkflow.dev',
+          url: 'https://docs.harnext.dev',
           icon: BookOpen,
         },
       ],

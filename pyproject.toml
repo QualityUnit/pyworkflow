@@ -125,8 +125,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://docs.pyworkflow.dev"
-Documentation = "https://docs.pyworkflow.dev"
+Homepage = "https://docs.harnext.dev"
+Documentation = "https://docs.harnext.dev"
 Repository = "https://github.com/QualityUnit/pyworkflow"
 Issues = "https://github.com/QualityUnit/pyworkflow/issues"
 

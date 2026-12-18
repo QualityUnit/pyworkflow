@@ -25,6 +25,9 @@ Environment Variables:
     PYWORKFLOW_POSTGRES_USER: PostgreSQL user
     PYWORKFLOW_POSTGRES_PASSWORD: PostgreSQL password
     PYWORKFLOW_POSTGRES_DATABASE: PostgreSQL database
+    PYWORKFLOW_POSTGRES_SSLMODE: PostgreSQL TLS mode (disable, allow, prefer, require,
+        verify-ca, verify-full; default: the driver's "prefer")
+    PYWORKFLOW_POSTGRES_SSLROOTCERT: CA certificate file for verifying the PostgreSQL server
     PYWORKFLOW_MYSQL_HOST: MySQL host
     PYWORKFLOW_MYSQL_PORT: MySQL port
     PYWORKFLOW_MYSQL_USER: MySQL user

@@ -19,18 +19,34 @@ Data is stored in a directory structure:
         schedules/
             {schedule_id}.json
         _token_index.json  (token -> hook_id mapping)
+
+Identifiers used in file names (run, step, schedule, stream, signal IDs) must
+pass :func:`pyworkflow.storage.ids.validate_storage_id`, and every path must
+resolve inside ``base_path``. Directories are created with mode 0700 and
+files with mode 0600; whole-file writes are atomic.
 """
 
 import asyncio
+import glob
 import hashlib
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
 from filelock import FileLock
 
 from pyworkflow.engine.events import Event, EventType
-from pyworkflow.storage.base import StorageBackend, scope_from_storage
+from pyworkflow.storage._fs import atomic_write_text, ensure_private_dir, open_private_append
+from pyworkflow.storage.base import (
+    StorageBackend,
+    clamp_list_page,
+    require_hook_run_id,
+    scope_from_storage,
+    warn_hook_lookup_without_run_id,
+)
+from pyworkflow.storage.ids import InvalidStorageIdError, validate_storage_id
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -70,7 +86,9 @@ class FileStorageBackend(StorageBackend):
         self.subscriptions_dir = self.base_path / "subscriptions"
         self.acknowledgments_dir = self.base_path / "acknowledgments"
 
-        # Create directories
+        # Create directories (mode 0700; refuses directories of other users)
+        ensure_private_dir(self.base_path)
+        self._base_resolved = Path(os.path.realpath(self.base_path))
         for dir_path in [
             self.runs_dir,
             self.events_dir,
@@ -84,13 +102,50 @@ class FileStorageBackend(StorageBackend):
             self.subscriptions_dir,
             self.acknowledgments_dir,
         ]:
-            dir_path.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(dir_path)
+
+    # Paths and writes
+
+    def _safe_path(self, directory: Path, filename: str, **ids: str) -> Path:
+        """Return ``directory / filename`` after checking the IDs in the name.
+
+        Each keyword argument is an identifier used to build ``filename``
+        (keyword = kind, for the error message). Every one must pass
+        :func:`validate_storage_id`, and the resulting path must resolve inside
+        the storage directory (which also rejects a symlink pointing out of it).
+
+        Raises:
+            InvalidStorageIdError: If an ID is invalid or the path escapes
+                the storage directory
+        """
+        for kind, value in ids.items():
+            validate_storage_id(value, kind)
+        path = directory / filename
+        if not self._inside_base(path):
+            raise InvalidStorageIdError(
+                f"Path for {', '.join(ids)} is outside the storage directory"
+            )
+        return path
+
+    def _inside_base(self, path: Path) -> bool:
+        """True if ``path``, with symlinks resolved, is inside the storage directory."""
+        return Path(os.path.realpath(path)).is_relative_to(self._base_resolved)
+
+    @staticmethod
+    def _atomic_write(path: Path, text: str) -> None:
+        """Replace ``path`` atomically with ``text`` (mode 0600, no symlink follow)."""
+        atomic_write_text(path, text)
+
+    @staticmethod
+    def _open_append(path: Path) -> IO[str]:
+        """Open ``path`` for appending (mode 0600, refuses a symlink)."""
+        return open_private_append(path)
 
     # Workflow Run Operations
 
     async def create_run(self, run: WorkflowRun) -> None:
         """Create a new workflow run record."""
-        run_file = self.runs_dir / f"{run.run_id}.json"
+        run_file = self._safe_path(self.runs_dir, f"{run.run_id}.json", run_id=run.run_id)
 
         if run_file.exists():
             raise ValueError(f"Workflow run {run.run_id} already exists")
@@ -98,23 +153,23 @@ class FileStorageBackend(StorageBackend):
         data = run.to_dict()
 
         # Use file lock for thread safety
-        lock_file = self.locks_dir / f"{run.run_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"{run.run_id}.lock", run_id=run.run_id)
         lock = FileLock(str(lock_file))
 
         def _write() -> None:
             with lock:
-                run_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(run_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_write)
 
     async def get_run(self, run_id: str) -> WorkflowRun | None:
         """Retrieve a workflow run by ID."""
-        run_file = self.runs_dir / f"{run_id}.json"
+        run_file = self._safe_path(self.runs_dir, f"{run_id}.json", run_id=run_id)
 
         if not run_file.exists():
             return None
 
-        lock_file = self.locks_dir / f"{run_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _read() -> dict | None:
@@ -151,12 +206,12 @@ class FileStorageBackend(StorageBackend):
         error: str | None = None,
     ) -> None:
         """Update workflow run status."""
-        run_file = self.runs_dir / f"{run_id}.json"
+        run_file = self._safe_path(self.runs_dir, f"{run_id}.json", run_id=run_id)
 
         if not run_file.exists():
             raise ValueError(f"Workflow run {run_id} not found")
 
-        lock_file = self.locks_dir / f"{run_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _update() -> None:
@@ -174,7 +229,7 @@ class FileStorageBackend(StorageBackend):
                 if status == RunStatus.COMPLETED:
                     data["completed_at"] = datetime.now(UTC).isoformat()
 
-                run_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(run_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_update)
 
@@ -184,12 +239,12 @@ class FileStorageBackend(StorageBackend):
         recovery_attempts: int,
     ) -> None:
         """Update the recovery attempts counter for a workflow run."""
-        run_file = self.runs_dir / f"{run_id}.json"
+        run_file = self._safe_path(self.runs_dir, f"{run_id}.json", run_id=run_id)
 
         if not run_file.exists():
             raise ValueError(f"Workflow run {run_id} not found")
 
-        lock_file = self.locks_dir / f"{run_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _update() -> None:
@@ -197,7 +252,7 @@ class FileStorageBackend(StorageBackend):
                 data = json.loads(run_file.read_text())
                 data["recovery_attempts"] = recovery_attempts
                 data["updated_at"] = datetime.now(UTC).isoformat()
-                run_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(run_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_update)
 
@@ -207,12 +262,12 @@ class FileStorageBackend(StorageBackend):
         context: dict,
     ) -> None:
         """Update the step context for a workflow run."""
-        run_file = self.runs_dir / f"{run_id}.json"
+        run_file = self._safe_path(self.runs_dir, f"{run_id}.json", run_id=run_id)
 
         if not run_file.exists():
             raise ValueError(f"Workflow run {run_id} not found")
 
-        lock_file = self.locks_dir / f"{run_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _update() -> None:
@@ -220,7 +275,7 @@ class FileStorageBackend(StorageBackend):
                 data = json.loads(run_file.read_text())
                 data["context"] = context
                 data["updated_at"] = datetime.now(UTC).isoformat()
-                run_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(run_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_update)
 
@@ -239,6 +294,7 @@ class FileStorageBackend(StorageBackend):
         cursor: str | None = None,
     ) -> tuple[list[WorkflowRun], str | None]:
         """List workflow runs with optional filtering and cursor-based pagination."""
+        limit, _ = clamp_list_page(limit)
 
         def _list() -> tuple[list[dict], str | None]:
             runs = []
@@ -305,8 +361,10 @@ class FileStorageBackend(StorageBackend):
 
     async def record_event(self, event: Event) -> None:
         """Record an event to the append-only event log."""
-        events_file = self.events_dir / f"{event.run_id}.jsonl"
-        lock_file = self.locks_dir / f"events_{event.run_id}.lock"
+        events_file = self._safe_path(self.events_dir, f"{event.run_id}.jsonl", run_id=event.run_id)
+        lock_file = self._safe_path(
+            self.locks_dir, f"events_{event.run_id}.lock", run_id=event.run_id
+        )
         lock = FileLock(str(lock_file))
 
         def _append() -> None:
@@ -331,7 +389,7 @@ class FileStorageBackend(StorageBackend):
                     "data": event.data,
                 }
 
-                with events_file.open("a") as f:
+                with self._open_append(events_file) as f:
                     f.write(json.dumps(event_data) + "\n")
 
         await asyncio.to_thread(_append)
@@ -342,7 +400,7 @@ class FileStorageBackend(StorageBackend):
         event_types: list[str] | None = None,
     ) -> list[Event]:
         """Retrieve all events for a workflow run."""
-        events_file = self.events_dir / f"{run_id}.jsonl"
+        events_file = self._safe_path(self.events_dir, f"{run_id}.jsonl", run_id=run_id)
 
         if not events_file.exists():
             return []
@@ -404,7 +462,7 @@ class FileStorageBackend(StorageBackend):
         Returns:
             True if a matching event exists, False otherwise
         """
-        events_file = self.events_dir / f"{run_id}.jsonl"
+        events_file = self._safe_path(self.events_dir, f"{run_id}.jsonl", run_id=run_id)
 
         if not events_file.exists():
             return False
@@ -440,7 +498,7 @@ class FileStorageBackend(StorageBackend):
 
     async def create_step(self, step: StepExecution) -> None:
         """Create a step execution record."""
-        step_file = self.steps_dir / f"{step.step_id}.json"
+        step_file = self._safe_path(self.steps_dir, f"{step.step_id}.json", step_id=step.step_id)
 
         if step_file.exists():
             raise ValueError(f"Step {step.step_id} already exists")
@@ -448,13 +506,13 @@ class FileStorageBackend(StorageBackend):
         data = step.to_dict()
 
         def _write() -> None:
-            step_file.write_text(json.dumps(data, indent=2))
+            self._atomic_write(step_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_write)
 
     async def get_step(self, step_id: str) -> StepExecution | None:
         """Retrieve a step execution by ID."""
-        step_file = self.steps_dir / f"{step_id}.json"
+        step_file = self._safe_path(self.steps_dir, f"{step_id}.json", step_id=step_id)
 
         if not step_file.exists():
             return None
@@ -473,7 +531,7 @@ class FileStorageBackend(StorageBackend):
         error: str | None = None,
     ) -> None:
         """Update step execution status."""
-        step_file = self.steps_dir / f"{step_id}.json"
+        step_file = self._safe_path(self.steps_dir, f"{step_id}.json", step_id=step_id)
 
         if not step_file.exists():
             raise ValueError(f"Step {step_id} not found")
@@ -492,7 +550,7 @@ class FileStorageBackend(StorageBackend):
             if status == "completed":
                 data["completed_at"] = datetime.utcnow().isoformat()
 
-            step_file.write_text(json.dumps(data, indent=2))
+            self._atomic_write(step_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_update)
 
@@ -527,11 +585,25 @@ class FileStorageBackend(StorageBackend):
         digest = hashlib.sha256(hashed_from.encode()).hexdigest()
         return f"{prefix}sha256-{digest}{suffix}"
 
+    @staticmethod
+    def _hook_file_part(hook_id: str) -> str:
+        """The hook id as used in a file name: itself, or a digest if unsafe.
+
+        Hook ids embed user-chosen hook names, so they are not restricted to
+        :func:`validate_storage_id`. Ids containing a path separator or NUL use
+        the digest-based name (such ids could not be stored as plain file
+        names before either).
+        """
+        if any(c and c in hook_id for c in ("\x00", os.sep, os.altsep, "/")):
+            return f"sha256-{hashlib.sha256(hook_id.encode()).hexdigest()}"
+        return hook_id
+
     def _hook_file(self, run_id: str, hook_id: str) -> Path:
-        """Path of a hook record; long hook ids get a digest-based name."""
-        return self.hooks_dir / self._fit_filename(
-            f"{run_id}__{hook_id}.json", hook_id, f"{run_id}__", ".json"
-        )
+        """Path of a hook record; long or unsafe hook ids get a digest-based name."""
+        validate_storage_id(run_id, "run_id")
+        part = self._hook_file_part(hook_id)
+        name = self._fit_filename(f"{run_id}__{part}.json", hook_id, f"{run_id}__", ".json")
+        return self._safe_path(self.hooks_dir, name, run_id=run_id)
 
     def _find_hook_file(self, hook_id: str, run_id: str | None) -> Path | None:
         """Locate an existing hook record, with or without its run_id."""
@@ -539,12 +611,16 @@ class FileStorageBackend(StorageBackend):
         if run_id:
             candidates.append(self._hook_file(run_id, hook_id))
         else:
-            # Old format (backwards compat), then any run's readable or
-            # digest-based name for this hook_id.
-            candidates.append(self.hooks_dir / f"{hook_id}.json")
+            # Deprecated: old format (no run_id in the name), then any run's
+            # readable or digest-based name for this hook_id.
+            warn_hook_lookup_without_run_id()
+            part = self._hook_file_part(hook_id)
+            if part == hook_id:
+                candidates.append(self.hooks_dir / f"{hook_id}.json")
             digest_name = f"sha256-{hashlib.sha256(hook_id.encode()).hexdigest()}.json"
-            for pattern in (f"*__{hook_id}.json", f"*__{digest_name}"):
+            for pattern in (f"*__{glob.escape(part)}.json", f"*__{digest_name}"):
                 candidates.extend(self.hooks_dir.glob(pattern))
+            candidates = [c for c in candidates if self._inside_base(c)]
         for candidate in candidates:
             try:
                 if candidate.exists():
@@ -555,14 +631,20 @@ class FileStorageBackend(StorageBackend):
         return None
 
     def _load_token_index(self) -> dict:
-        """Load the token -> hook_id index."""
+        """Load the token -> hook_id index.
+
+        A symlink in place of the index is not followed; it is treated as an
+        empty index and replaced by the next save.
+        """
+        if self._token_index_file.is_symlink():
+            return {}
         if self._token_index_file.exists():
             return json.loads(self._token_index_file.read_text())
         return {}
 
     def _save_token_index(self, index: dict) -> None:
         """Save the token -> hook_id index."""
-        self._token_index_file.write_text(json.dumps(index, indent=2))
+        self._atomic_write(self._token_index_file, json.dumps(index, indent=2))
 
     async def create_hook(self, hook: Hook) -> None:
         """Create a hook record."""
@@ -575,7 +657,7 @@ class FileStorageBackend(StorageBackend):
 
         def _write() -> None:
             with lock:
-                hook_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(hook_file, json.dumps(data, indent=2))
                 # Update token index (stores run_id:hook_id as value)
                 index = self._load_token_index()
                 index[hook.token] = f"{hook.run_id}:{hook.hook_id}"
@@ -620,11 +702,14 @@ class FileStorageBackend(StorageBackend):
         run_id: str | None = None,
     ) -> None:
         """Update hook status and optionally payload."""
+        run_id = require_hook_run_id(run_id, "update_hook_status")
         hook_file = self._find_hook_file(hook_id, run_id)
         if hook_file is None:
             raise ValueError(f"Hook {hook_id} not found")
 
-        safe_hook_id = hook_id.replace("/", "_").replace(":", "_")
+        safe_hook_id = hook_id
+        for c in ("/", ":", "\\", "\x00"):
+            safe_hook_id = safe_hook_id.replace(c, "_")
         lock_file = self.locks_dir / self._fit_filename(
             f"hook_{safe_hook_id}.lock", hook_id, "hook_", ".lock"
         )
@@ -641,7 +726,7 @@ class FileStorageBackend(StorageBackend):
                 if status == HookStatus.RECEIVED:
                     data["received_at"] = datetime.now(UTC).isoformat()
 
-                hook_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(hook_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_update)
 
@@ -653,6 +738,7 @@ class FileStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Hook]:
         """List hooks with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
 
         def _list() -> list[dict]:
             hooks = []
@@ -682,12 +768,12 @@ class FileStorageBackend(StorageBackend):
         self, run_id: str, from_status: RunStatus, to_status: RunStatus
     ) -> bool:
         """Atomically transition run status using file lock."""
-        run_file = self.runs_dir / f"{run_id}.json"
+        run_file = self._safe_path(self.runs_dir, f"{run_id}.json", run_id=run_id)
 
         if not run_file.exists():
             return False
 
-        lock_file = self.locks_dir / f"{run_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _try_claim() -> bool:
@@ -699,7 +785,7 @@ class FileStorageBackend(StorageBackend):
                     return False
                 data["status"] = to_status.value
                 data["updated_at"] = datetime.now(UTC).isoformat()
-                run_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(run_file, json.dumps(data, indent=2))
                 return True
 
         return await asyncio.to_thread(_try_claim)
@@ -708,19 +794,19 @@ class FileStorageBackend(StorageBackend):
 
     async def set_cancellation_flag(self, run_id: str) -> None:
         """Set a cancellation flag for a workflow run."""
-        cancel_file = self.runs_dir / f"{run_id}.cancel"
-        lock_file = self.locks_dir / f"{run_id}_cancel.lock"
+        cancel_file = self._safe_path(self.runs_dir, f"{run_id}.cancel", run_id=run_id)
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}_cancel.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _write() -> None:
             with lock:
-                cancel_file.write_text(datetime.now(UTC).isoformat())
+                self._atomic_write(cancel_file, datetime.now(UTC).isoformat())
 
         await asyncio.to_thread(_write)
 
     async def check_cancellation_flag(self, run_id: str) -> bool:
         """Check if a cancellation flag is set for a workflow run."""
-        cancel_file = self.runs_dir / f"{run_id}.cancel"
+        cancel_file = self._safe_path(self.runs_dir, f"{run_id}.cancel", run_id=run_id)
 
         def _check() -> bool:
             return cancel_file.exists()
@@ -729,8 +815,8 @@ class FileStorageBackend(StorageBackend):
 
     async def clear_cancellation_flag(self, run_id: str) -> None:
         """Clear the cancellation flag for a workflow run."""
-        cancel_file = self.runs_dir / f"{run_id}.cancel"
-        lock_file = self.locks_dir / f"{run_id}_cancel.lock"
+        cancel_file = self._safe_path(self.runs_dir, f"{run_id}.cancel", run_id=run_id)
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}_cancel.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _clear() -> None:
@@ -748,12 +834,12 @@ class FileStorageBackend(StorageBackend):
         continued_to_run_id: str,
     ) -> None:
         """Update the continuation link for a workflow run."""
-        run_file = self.runs_dir / f"{run_id}.json"
+        run_file = self._safe_path(self.runs_dir, f"{run_id}.json", run_id=run_id)
 
         if not run_file.exists():
             raise ValueError(f"Workflow run {run_id} not found")
 
-        lock_file = self.locks_dir / f"{run_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"{run_id}.lock", run_id=run_id)
         lock = FileLock(str(lock_file))
 
         def _update() -> None:
@@ -761,7 +847,7 @@ class FileStorageBackend(StorageBackend):
                 data = json.loads(run_file.read_text())
                 data["continued_to_run_id"] = continued_to_run_id
                 data["updated_at"] = datetime.now(UTC).isoformat()
-                run_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(run_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_update)
 
@@ -840,30 +926,40 @@ class FileStorageBackend(StorageBackend):
 
     async def create_schedule(self, schedule: Schedule) -> None:
         """Create a new schedule record."""
-        schedule_file = self.schedules_dir / f"{schedule.schedule_id}.json"
+        schedule_file = self._safe_path(
+            self.schedules_dir, f"{schedule.schedule_id}.json", schedule_id=schedule.schedule_id
+        )
 
         if schedule_file.exists():
             raise ValueError(f"Schedule {schedule.schedule_id} already exists")
 
         data = schedule.to_dict()
 
-        lock_file = self.locks_dir / f"schedule_{schedule.schedule_id}.lock"
+        lock_file = self._safe_path(
+            self.locks_dir,
+            f"schedule_{schedule.schedule_id}.lock",
+            schedule_id=schedule.schedule_id,
+        )
         lock = FileLock(str(lock_file))
 
         def _write() -> None:
             with lock:
-                schedule_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(schedule_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_write)
 
     async def get_schedule(self, schedule_id: str) -> Schedule | None:
         """Retrieve a schedule by ID."""
-        schedule_file = self.schedules_dir / f"{schedule_id}.json"
+        schedule_file = self._safe_path(
+            self.schedules_dir, f"{schedule_id}.json", schedule_id=schedule_id
+        )
 
         if not schedule_file.exists():
             return None
 
-        lock_file = self.locks_dir / f"schedule_{schedule_id}.lock"
+        lock_file = self._safe_path(
+            self.locks_dir, f"schedule_{schedule_id}.lock", schedule_id=schedule_id
+        )
         lock = FileLock(str(lock_file))
 
         def _read() -> dict | None:
@@ -877,19 +973,25 @@ class FileStorageBackend(StorageBackend):
 
     async def update_schedule(self, schedule: Schedule) -> None:
         """Update an existing schedule."""
-        schedule_file = self.schedules_dir / f"{schedule.schedule_id}.json"
+        schedule_file = self._safe_path(
+            self.schedules_dir, f"{schedule.schedule_id}.json", schedule_id=schedule.schedule_id
+        )
 
         if not schedule_file.exists():
             raise ValueError(f"Schedule {schedule.schedule_id} does not exist")
 
         data = schedule.to_dict()
 
-        lock_file = self.locks_dir / f"schedule_{schedule.schedule_id}.lock"
+        lock_file = self._safe_path(
+            self.locks_dir,
+            f"schedule_{schedule.schedule_id}.lock",
+            schedule_id=schedule.schedule_id,
+        )
         lock = FileLock(str(lock_file))
 
         def _write() -> None:
             with lock:
-                schedule_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(schedule_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_write)
 
@@ -912,6 +1014,7 @@ class FileStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Schedule]:
         """List schedules with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
 
         def _list() -> list[dict]:
             schedules = []
@@ -1011,21 +1114,27 @@ class FileStorageBackend(StorageBackend):
                     # Delete run file
                     run_file.unlink(missing_ok=True)
                     # Delete events file
-                    (self.events_dir / f"{run_id}.jsonl").unlink(missing_ok=True)
+                    self._safe_path(self.events_dir, f"{run_id}.jsonl", run_id=run_id).unlink(
+                        missing_ok=True
+                    )
                     # Delete step files belonging to this run
                     for sf in list(self.steps_dir.glob("*.json")):
                         try:
                             sd = json.loads(sf.read_text())
                             if sd.get("run_id") == run_id:
                                 # Also delete checkpoint for this step
-                                (self.checkpoints_dir / f"{sd['step_id']}.json").unlink(
-                                    missing_ok=True
-                                )
+                                self._safe_path(
+                                    self.checkpoints_dir,
+                                    f"{sd['step_id']}.json",
+                                    step_id=sd["step_id"],
+                                ).unlink(missing_ok=True)
                                 sf.unlink(missing_ok=True)
                         except Exception:
                             pass
                     # Delete hook files for this run
-                    for hf in list(self.hooks_dir.glob(f"{run_id}__*.json")):
+                    for hf in list(
+                        self.hooks_dir.glob(f"{validate_storage_id(run_id, 'run_id')}__*.json")
+                    ):
                         hf.unlink(missing_ok=True)
                     count += 1
                 except Exception:
@@ -1038,7 +1147,7 @@ class FileStorageBackend(StorageBackend):
                     signals = json.loads(sig_file.read_text())
                     kept = [s for s in signals if s.get("published_at", "") >= cutoff_iso]
                     if len(kept) < len(signals):
-                        sig_file.write_text(json.dumps(kept, indent=2))
+                        self._atomic_write(sig_file, json.dumps(kept, indent=2))
                 except Exception:
                     pass
 
@@ -1080,24 +1189,32 @@ class FileStorageBackend(StorageBackend):
 
     async def save_checkpoint(self, step_run_id: str, data: dict) -> None:
         """Save checkpoint data for a step execution."""
-        checkpoint_file = self.checkpoints_dir / f"{step_run_id}.json"
-        lock_file = self.locks_dir / f"checkpoint_{step_run_id}.lock"
+        checkpoint_file = self._safe_path(
+            self.checkpoints_dir, f"{step_run_id}.json", step_run_id=step_run_id
+        )
+        lock_file = self._safe_path(
+            self.locks_dir, f"checkpoint_{step_run_id}.lock", step_run_id=step_run_id
+        )
         lock = FileLock(str(lock_file))
 
         def _write() -> None:
             with lock:
-                checkpoint_file.write_text(json.dumps(data, indent=2))
+                self._atomic_write(checkpoint_file, json.dumps(data, indent=2))
 
         await asyncio.to_thread(_write)
 
     async def load_checkpoint(self, step_run_id: str) -> dict | None:
         """Load checkpoint data for a step execution."""
-        checkpoint_file = self.checkpoints_dir / f"{step_run_id}.json"
+        checkpoint_file = self._safe_path(
+            self.checkpoints_dir, f"{step_run_id}.json", step_run_id=step_run_id
+        )
 
         if not checkpoint_file.exists():
             return None
 
-        lock_file = self.locks_dir / f"checkpoint_{step_run_id}.lock"
+        lock_file = self._safe_path(
+            self.locks_dir, f"checkpoint_{step_run_id}.lock", step_run_id=step_run_id
+        )
         lock = FileLock(str(lock_file))
 
         def _read() -> dict | None:
@@ -1113,8 +1230,12 @@ class FileStorageBackend(StorageBackend):
 
     async def delete_checkpoint(self, step_run_id: str) -> None:
         """Delete checkpoint data for a step execution."""
-        checkpoint_file = self.checkpoints_dir / f"{step_run_id}.json"
-        lock_file = self.locks_dir / f"checkpoint_{step_run_id}.lock"
+        checkpoint_file = self._safe_path(
+            self.checkpoints_dir, f"{step_run_id}.json", step_run_id=step_run_id
+        )
+        lock_file = self._safe_path(
+            self.locks_dir, f"checkpoint_{step_run_id}.lock", step_run_id=step_run_id
+        )
         lock = FileLock(str(lock_file))
 
         def _delete() -> None:
@@ -1128,8 +1249,8 @@ class FileStorageBackend(StorageBackend):
 
     async def create_stream(self, stream_id: str, metadata: dict | None = None) -> None:
         """Create a new stream."""
-        stream_file = self.streams_dir / f"{stream_id}.json"
-        lock_file = self.locks_dir / f"stream_{stream_id}.lock"
+        stream_file = self._safe_path(self.streams_dir, f"{stream_id}.json", stream_id=stream_id)
+        lock_file = self._safe_path(self.locks_dir, f"stream_{stream_id}.lock", stream_id=stream_id)
         lock = FileLock(str(lock_file))
 
         def _write() -> None:
@@ -1142,18 +1263,18 @@ class FileStorageBackend(StorageBackend):
                     "created_at": datetime.now(UTC).isoformat(),
                     "metadata": metadata or {},
                 }
-                stream_file.write_text(json.dumps(stream_data, indent=2))
+                self._atomic_write(stream_file, json.dumps(stream_data, indent=2))
 
         await asyncio.to_thread(_write)
 
     async def get_stream(self, stream_id: str) -> dict | None:
         """Get a stream by ID."""
-        stream_file = self.streams_dir / f"{stream_id}.json"
+        stream_file = self._safe_path(self.streams_dir, f"{stream_id}.json", stream_id=stream_id)
 
         if not stream_file.exists():
             return None
 
-        lock_file = self.locks_dir / f"stream_{stream_id}.lock"
+        lock_file = self._safe_path(self.locks_dir, f"stream_{stream_id}.lock", stream_id=stream_id)
         lock = FileLock(str(lock_file))
 
         def _read() -> dict | None:
@@ -1178,13 +1299,17 @@ class FileStorageBackend(StorageBackend):
         metadata: dict | None = None,
     ) -> int:
         """Publish a signal to a stream."""
-        lock_file = self.locks_dir / f"signals_{stream_id}.lock"
+        lock_file = self._safe_path(
+            self.locks_dir, f"signals_{stream_id}.lock", stream_id=stream_id
+        )
         lock = FileLock(str(lock_file))
 
         def _write() -> int:
             with lock:
                 # Read existing signals for this stream to get next sequence
-                signals_file = self.signals_dir / f"{stream_id}.json"
+                signals_file = self._safe_path(
+                    self.signals_dir, f"{stream_id}.json", stream_id=stream_id
+                )
                 signals = []
                 if signals_file.exists():
                     content = signals_file.read_text()
@@ -1217,7 +1342,7 @@ class FileStorageBackend(StorageBackend):
                     "metadata": metadata or {},
                 }
                 signals.append(signal_data)
-                signals_file.write_text(json.dumps(signals, indent=2))
+                self._atomic_write(signals_file, json.dumps(signals, indent=2))
                 return seq
 
         return await asyncio.to_thread(_write)
@@ -1229,12 +1354,14 @@ class FileStorageBackend(StorageBackend):
         limit: int = 100,
     ) -> list[dict]:
         """Get signals from a stream after a given sequence number."""
-        signals_file = self.signals_dir / f"{stream_id}.json"
+        signals_file = self._safe_path(self.signals_dir, f"{stream_id}.json", stream_id=stream_id)
 
         if not signals_file.exists():
             return []
 
-        lock_file = self.locks_dir / f"signals_{stream_id}.lock"
+        lock_file = self._safe_path(
+            self.locks_dir, f"signals_{stream_id}.lock", stream_id=stream_id
+        )
         lock = FileLock(str(lock_file))
 
         def _read() -> list[dict]:
@@ -1261,8 +1388,18 @@ class FileStorageBackend(StorageBackend):
         stream_run_id: str | None = None,
     ) -> None:
         """Register a stream step's subscription to signal types."""
-        sub_file = self.subscriptions_dir / f"{stream_id}__{step_run_id}.json"
-        lock_file = self.locks_dir / f"sub_{stream_id}_{step_run_id}.lock"
+        sub_file = self._safe_path(
+            self.subscriptions_dir,
+            f"{stream_id}__{step_run_id}.json",
+            stream_id=stream_id,
+            step_run_id=step_run_id,
+        )
+        lock_file = self._safe_path(
+            self.locks_dir,
+            f"sub_{stream_id}_{step_run_id}.lock",
+            stream_id=stream_id,
+            step_run_id=step_run_id,
+        )
         lock = FileLock(str(lock_file))
 
         def _write() -> None:
@@ -1280,7 +1417,7 @@ class FileStorageBackend(StorageBackend):
                     "stream_run_id": stream_run_id,
                     "created_at": datetime.now(UTC).isoformat(),
                 }
-                sub_file.write_text(json.dumps(sub_data, indent=2))
+                self._atomic_write(sub_file, json.dumps(sub_data, indent=2))
 
         await asyncio.to_thread(_write)
 
@@ -1294,7 +1431,9 @@ class FileStorageBackend(StorageBackend):
 
         def _read() -> list[dict]:
             result = []
-            for sub_file in self.subscriptions_dir.glob(f"{stream_id}__*.json"):
+            for sub_file in self.subscriptions_dir.glob(
+                f"{validate_storage_id(stream_id, 'stream_id')}__*.json"
+            ):
                 content = sub_file.read_text()
                 if not content.strip():
                     continue
@@ -1317,8 +1456,18 @@ class FileStorageBackend(StorageBackend):
         status: str,
     ) -> None:
         """Update a subscription's status."""
-        sub_file = self.subscriptions_dir / f"{stream_id}__{step_run_id}.json"
-        lock_file = self.locks_dir / f"sub_{stream_id}_{step_run_id}.lock"
+        sub_file = self._safe_path(
+            self.subscriptions_dir,
+            f"{stream_id}__{step_run_id}.json",
+            stream_id=stream_id,
+            step_run_id=step_run_id,
+        )
+        lock_file = self._safe_path(
+            self.locks_dir,
+            f"sub_{stream_id}_{step_run_id}.lock",
+            stream_id=stream_id,
+            step_run_id=step_run_id,
+        )
         lock = FileLock(str(lock_file))
 
         def _update() -> None:
@@ -1330,7 +1479,7 @@ class FileStorageBackend(StorageBackend):
                     return
                 sub = json.loads(content)
                 sub["status"] = status
-                sub_file.write_text(json.dumps(sub, indent=2))
+                self._atomic_write(sub_file, json.dumps(sub, indent=2))
 
         await asyncio.to_thread(_update)
 
@@ -1340,7 +1489,12 @@ class FileStorageBackend(StorageBackend):
         step_run_id: str,
     ) -> None:
         """Acknowledge that a signal has been processed by a step."""
-        ack_file = self.acknowledgments_dir / f"{signal_id}__{step_run_id}.json"
+        ack_file = self._safe_path(
+            self.acknowledgments_dir,
+            f"{signal_id}__{step_run_id}.json",
+            signal_id=signal_id,
+            step_run_id=step_run_id,
+        )
 
         def _write() -> None:
             ack_data = {
@@ -1348,7 +1502,7 @@ class FileStorageBackend(StorageBackend):
                 "step_run_id": step_run_id,
                 "acknowledged_at": datetime.now(UTC).isoformat(),
             }
-            ack_file.write_text(json.dumps(ack_data, indent=2))
+            self._atomic_write(ack_file, json.dumps(ack_data, indent=2))
 
         await asyncio.to_thread(_write)
 
@@ -1361,7 +1515,12 @@ class FileStorageBackend(StorageBackend):
 
         def _read() -> list[dict]:
             # Get subscription
-            sub_file = self.subscriptions_dir / f"{stream_id}__{step_run_id}.json"
+            sub_file = self._safe_path(
+                self.subscriptions_dir,
+                f"{stream_id}__{step_run_id}.json",
+                stream_id=stream_id,
+                step_run_id=step_run_id,
+            )
             if not sub_file.exists():
                 return []
 
@@ -1374,7 +1533,9 @@ class FileStorageBackend(StorageBackend):
                 return []
 
             # Get all signals for stream
-            signals_file = self.signals_dir / f"{stream_id}.json"
+            signals_file = self._safe_path(
+                self.signals_dir, f"{stream_id}.json", stream_id=stream_id
+            )
             if not signals_file.exists():
                 return []
 
@@ -1388,7 +1549,12 @@ class FileStorageBackend(StorageBackend):
             for sig in signals:
                 if sig.get("signal_type") not in signal_types:
                     continue
-                ack_file = self.acknowledgments_dir / f"{sig['signal_id']}__{step_run_id}.json"
+                ack_file = self._safe_path(
+                    self.acknowledgments_dir,
+                    f"{sig['signal_id']}__{step_run_id}.json",
+                    signal_id=sig["signal_id"],
+                    step_run_id=step_run_id,
+                )
                 if not ack_file.exists():
                     sig["stream_run_id"] = scope_from_storage(sig.get("stream_run_id"))
                     pending.append(sig)

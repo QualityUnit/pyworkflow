@@ -769,9 +769,11 @@ class TestSqliteHookRecord:
     async def test_ids_are_not_swapped(self, tmp_path):
         storage = await _make_storage("sqlite", tmp_path)
         await _seed_hook(storage, "run_a", "hook_b_1")
+        with pytest.warns(DeprecationWarning, match="without run_id"):
+            unscoped = await storage.get_hook("hook_b_1")
         for record in [
             await storage.get_hook("hook_b_1", run_id="run_a"),
-            await storage.get_hook("hook_b_1"),
+            unscoped,
             *(await storage.list_hooks(run_id="run_a")),
         ]:
             assert (record.run_id, record.hook_id) == ("run_a", "hook_b_1")

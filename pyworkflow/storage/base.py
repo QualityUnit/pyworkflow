@@ -5,6 +5,7 @@ All storage implementations must implement this interface to ensure consistency
 across different backends (File, Redis, SQLite, PostgreSQL).
 """
 
+import warnings
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any
@@ -34,6 +35,79 @@ def scope_from_storage(value: Any) -> str | None:
     if value is None or value == "" or value == UNSCOPED_STREAM_RUN_ID:
         return None
     return str(value)
+
+
+#: Largest page ``list_runs`` / ``list_hooks`` / ``list_schedules`` return.
+#: Larger ``limit`` values are reduced to this.
+MAX_LIST_LIMIT = 1000
+
+#: Largest ``offset`` ``list_hooks`` / ``list_schedules`` accept.
+MAX_LIST_OFFSET = 1_000_000
+
+
+def clamp_list_page(limit: int, offset: int = 0) -> tuple[int, int]:
+    """Check and bound the paging arguments of a ``list_*`` call.
+
+    Backends call this before running a list query, so that a caller cannot
+    ask for an unbounded result set (SQLite treats ``LIMIT -1`` as "no
+    limit") or a huge offset scan.
+
+    Returns:
+        ``(limit, offset)`` with ``limit`` reduced to at most ``MAX_LIST_LIMIT``
+
+    Raises:
+        ValueError: If ``limit`` or ``offset`` is negative or not an integer,
+            or ``offset`` exceeds ``MAX_LIST_OFFSET``
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    if offset > MAX_LIST_OFFSET:
+        raise ValueError(f"offset must be at most {MAX_LIST_OFFSET}")
+    return min(limit, MAX_LIST_LIMIT), offset
+
+
+def escape_like(value: str, escape: str = "!") -> str:
+    """Escape ``value`` for use inside a SQL ``LIKE`` pattern.
+
+    The escape character, ``%`` and ``_`` are prefixed with ``escape`` so they
+    match literally. Use the result with ``LIKE ? ESCAPE '!'`` (or the chosen
+    ``escape``) and bind it as a parameter. The default ``!`` avoids
+    backslash, whose meaning inside SQL string literals differs between
+    databases and server settings.
+    """
+    return (
+        value.replace(escape, escape + escape).replace("%", escape + "%").replace("_", escape + "_")
+    )
+
+
+def require_hook_run_id(run_id: str | None, operation: str) -> str:
+    """Return ``run_id``, or refuse a hook write that does not name its run.
+
+    Hook ids are only unique within a run (the same workflow creates the same
+    hook ids in every run), so a write keyed by ``hook_id`` alone could change
+    another run's hook. Backends call this from ``update_hook_status``.
+
+    Raises:
+        ValueError: If ``run_id`` is empty
+    """
+    if not run_id:
+        raise ValueError(
+            f"{operation}() requires run_id: hook ids are only unique within a run, "
+            "so a hook cannot be changed by hook_id alone"
+        )
+    return run_id
+
+
+def warn_hook_lookup_without_run_id() -> None:
+    """Warn that ``get_hook()`` was called without ``run_id`` (deprecated)."""
+    warnings.warn(
+        "get_hook() without run_id is deprecated and may return another run's hook "
+        "with the same id; pass run_id",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 class StorageBackend(ABC):
@@ -185,7 +259,8 @@ class StorageBackend(ABC):
             status: Filter by status
             start_time: Filter runs started at or after this time
             end_time: Filter runs started before this time
-            limit: Maximum number of results
+            limit: Maximum number of results (non-negative; values above
+                ``MAX_LIST_LIMIT`` are reduced to it, see :func:`clamp_list_page`)
             cursor: Run ID to start after (for pagination)
 
         Returns:
@@ -354,9 +429,13 @@ class StorageBackend(ABC):
         """
         Retrieve a hook by ID.
 
+        Hook ids are only unique within a run, so callers must pass ``run_id``.
+        Calling without it is deprecated: built-in backends then warn
+        (``DeprecationWarning``) and may return a hook of another run.
+
         Args:
             hook_id: Hook identifier
-            run_id: Run ID (required for composite key lookup in SQL backends)
+            run_id: ID of the run the hook belongs to
 
         Returns:
             Hook if found, None otherwise
@@ -397,7 +476,12 @@ class StorageBackend(ABC):
             hook_id: Hook identifier
             status: New status
             payload: JSON serialized payload (if received)
-            run_id: Run ID (required for composite key lookup in SQL backends)
+            run_id: ID of the run the hook belongs to. Required: hook ids are only
+                unique within a run. The parameter keeps its ``None`` default for
+                compatibility, but implementations must refuse a missing
+                ``run_id`` (built-in backends raise ``ValueError`` via
+                :func:`require_hook_run_id`) instead of changing hooks of other
+                runs.
         """
         pass
 
@@ -415,8 +499,9 @@ class StorageBackend(ABC):
         Args:
             run_id: Filter by workflow run ID
             status: Filter by status
-            limit: Maximum number of results
-            offset: Number of results to skip
+            limit: Maximum number of results (non-negative; values above
+                ``MAX_LIST_LIMIT`` are reduced to it, see :func:`clamp_list_page`)
+            offset: Number of results to skip (0 to ``MAX_LIST_OFFSET``)
 
         Returns:
             List of Hook instances
@@ -653,8 +738,9 @@ class StorageBackend(ABC):
         Args:
             workflow_name: Filter by workflow name (None = all)
             status: Filter by status (None = all)
-            limit: Maximum number of results
-            offset: Number of results to skip
+            limit: Maximum number of results (non-negative; values above
+                ``MAX_LIST_LIMIT`` are reduced to it, see :func:`clamp_list_page`)
+            offset: Number of results to skip (0 to ``MAX_LIST_OFFSET``)
 
         Returns:
             List of Schedule instances, sorted by created_at descending

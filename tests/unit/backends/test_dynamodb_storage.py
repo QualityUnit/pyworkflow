@@ -873,7 +873,8 @@ class TestHookOperations:
             }
         )
 
-        result = await backend.get_hook("hook_1")
+        with pytest.warns(DeprecationWarning, match="without run_id"):
+            result = await backend.get_hook("hook_1")
 
         assert result is not None
         assert result.hook_id == "hook_1"
@@ -884,7 +885,8 @@ class TestHookOperations:
         backend, mock_client = mock_backend
         mock_client.get_item = AsyncMock(return_value={})
 
-        result = await backend.get_hook("nonexistent")
+        with pytest.warns(DeprecationWarning, match="without run_id"):
+            result = await backend.get_hook("nonexistent")
 
         assert result is None
 
@@ -938,9 +940,12 @@ class TestHookOperations:
             hook_id="hook_1",
             status=HookStatus.RECEIVED,
             payload='{"data": "payload"}',
+            run_id="run_1",
         )
 
         mock_client.update_item.assert_called_once()
+        key = mock_client.update_item.call_args.kwargs["Key"]
+        assert key["PK"] == {"S": "HOOK#run_1#hook_1"}
 
     @pytest.mark.asyncio
     async def test_list_hooks(self, mock_backend):

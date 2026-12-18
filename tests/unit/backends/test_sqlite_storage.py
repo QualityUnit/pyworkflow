@@ -817,7 +817,8 @@ class TestHookOperations:
 
         mock_conn.execute = mock_execute
 
-        hook = await backend.get_hook("hook_123")
+        with pytest.warns(DeprecationWarning, match="without run_id"):
+            hook = await backend.get_hook("hook_123")
 
         assert hook is not None
         assert hook.hook_id == "hook_123"
@@ -836,7 +837,8 @@ class TestHookOperations:
 
         mock_conn.execute = mock_execute
 
-        hook = await backend.get_hook("nonexistent")
+        with pytest.warns(DeprecationWarning, match="without run_id"):
+            hook = await backend.get_hook("nonexistent")
 
         assert hook is None
 
@@ -878,12 +880,13 @@ class TestHookOperations:
         mock_conn.commit = AsyncMock()
 
         await backend.update_hook_status(
-            "hook_123", HookStatus.RECEIVED, payload='{"data": "test"}'
+            "hook_123", HookStatus.RECEIVED, payload='{"data": "test"}', run_id="run_123"
         )
 
         mock_conn.execute.assert_called_once()
         call_args = mock_conn.execute.call_args
         assert "UPDATE hooks" in call_args[0][0]
+        assert "run_id = " in call_args[0][0]
         mock_conn.commit.assert_called_once()
 
     @pytest.mark.asyncio

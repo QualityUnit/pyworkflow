@@ -14,7 +14,13 @@ import threading
 from datetime import UTC, datetime
 
 from pyworkflow.engine.events import Event
-from pyworkflow.storage.base import StorageBackend, scope_from_storage
+from pyworkflow.storage.base import (
+    StorageBackend,
+    clamp_list_page,
+    require_hook_run_id,
+    scope_from_storage,
+    warn_hook_lookup_without_run_id,
+)
 from pyworkflow.storage.schemas import (
     Hook,
     HookStatus,
@@ -152,6 +158,7 @@ class InMemoryStorageBackend(StorageBackend):
         cursor: str | None = None,
     ) -> tuple[list[WorkflowRun], str | None]:
         """List workflow runs with optional filtering and cursor-based pagination."""
+        limit, _ = clamp_list_page(limit)
         import json
 
         with self._lock:
@@ -357,7 +364,8 @@ class InMemoryStorageBackend(StorageBackend):
             if run_id:
                 return self._hooks.get((run_id, hook_id))
             else:
-                # Fallback: find any hook with this ID (may return wrong one if duplicates)
+                # Deprecated: any run's hook with this id
+                warn_hook_lookup_without_run_id()
                 for (_r_id, h_id), hook in self._hooks.items():
                     if h_id == hook_id:
                         return hook
@@ -379,16 +387,9 @@ class InMemoryStorageBackend(StorageBackend):
         run_id: str | None = None,
     ) -> None:
         """Update hook status and optionally payload."""
+        run_id = require_hook_run_id(run_id, "update_hook_status")
         with self._lock:
-            if run_id:
-                hook = self._hooks.get((run_id, hook_id))
-            else:
-                # Fallback: find any hook with this ID
-                hook = None
-                for (_r_id, h_id), h in self._hooks.items():
-                    if h_id == hook_id:
-                        hook = h
-                        break
+            hook = self._hooks.get((run_id, hook_id))
             if hook:
                 hook.status = status
                 if payload is not None:
@@ -404,6 +405,7 @@ class InMemoryStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Hook]:
         """List hooks with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         with self._lock:
             hooks = list(self._hooks.values())
 
@@ -566,6 +568,7 @@ class InMemoryStorageBackend(StorageBackend):
         offset: int = 0,
     ) -> list[Schedule]:
         """List schedules with optional filtering."""
+        limit, offset = clamp_list_page(limit, offset)
         with self._lock:
             schedules = list(self._schedules.values())
 

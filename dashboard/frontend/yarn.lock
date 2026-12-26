@@ -561,19 +561,19 @@
     "@radix-ui/react-use-layout-effect" "1.1.6"
     "@radix-ui/utils" "0.0.5"
 
-"@radix-ui/react-checkbox@^1.4.4":
-  version "1.4.4"
-  resolved "https://registry.npmjs.org/@radix-ui/react-checkbox/-/react-checkbox-1.4.4.tgz"
-  integrity sha512-ag1tPzdksOkmsmcCrR1Id8n+8eU59GzSguLT9WjT8DEobgCI5t2f3RS8rsZ4buQnRXRx2+Jttgwc+9uf0rlwXQ==
+"@radix-ui/react-checkbox@^1.4.6":
+  version "1.4.6"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-checkbox/-/react-checkbox-1.4.6.tgz#668c08121693770d34a1402b9eeb8027c0f4b1b0"
+  integrity sha512-MwS4x/8INXsamsEZ9wTf2N/eGGi8hctgXm0e1CuJOqSHwHFvBv/ddAGihK3FH4yEsqPyYwARs9e/z3Fho+jF6g==
   dependencies:
     "@radix-ui/react-compose-refs" "1.1.7"
     "@radix-ui/react-context" "1.3.2"
-    "@radix-ui/react-presence" "1.1.13"
-    "@radix-ui/react-primitive" "2.2.3"
-    "@radix-ui/react-use-controllable-state" "1.3.3"
+    "@radix-ui/react-presence" "1.1.15"
+    "@radix-ui/react-primitive" "2.2.4"
+    "@radix-ui/react-use-controllable-state" "1.3.4"
     "@radix-ui/react-use-is-hydrated" "0.1.5"
-    "@radix-ui/react-use-size" "1.1.7"
-    "@radix-ui/utils" "0.0.5"
+    "@radix-ui/react-use-size" "1.1.8"
+    "@radix-ui/utils" "0.0.6"
 
 "@radix-ui/react-collapsible@^1.2.4":
   version "1.2.4"
@@ -766,12 +766,26 @@
   dependencies:
     "@radix-ui/react-use-layout-effect" "1.1.6"
 
-"@radix-ui/react-primitive@2.2.3", "@radix-ui/react-primitive@^2.0.2":
+"@radix-ui/react-presence@1.1.15":
+  version "1.1.15"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-presence/-/react-presence-1.1.15.tgz#002cc65c15324d9bcd7f14d89fe273f8fcfcb50a"
+  integrity sha512-Dafy9Bwk5FunY//hhwzesMDEcxHJhih0I3JNNutxEmSUj60sm+J6nsxLB071LY34n0n9J+F5khxuLUU2VJ40MQ==
+  dependencies:
+    "@radix-ui/react-use-layout-effect" "1.1.6"
+
+"@radix-ui/react-primitive@2.2.3":
   version "2.2.3"
   resolved "https://registry.npmjs.org/@radix-ui/react-primitive/-/react-primitive-2.2.3.tgz"
   integrity sha512-ZjzQ6DzzYzcdRDYq9IuA5sjee7PN+a0/WvFzfTuhrWk8KVSZzheX+9FKi5gytinF0WDf72LLP5xlyDg6dlduIg==
   dependencies:
     "@radix-ui/react-slot" "1.5.3"
+
+"@radix-ui/react-primitive@2.2.4", "@radix-ui/react-primitive@^2.0.2":
+  version "2.2.4"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-primitive/-/react-primitive-2.2.4.tgz#ccdbcde97891d19a6b112883591748ef107d067c"
+  integrity sha512-Q5UwgP/iJhukWCtm4w2X7TdpecryJe8cEybAFf3bceXZX06sLECO21ekOeZJlFsVEE5lKC3p8av8t/06nH+a8Q==
+  dependencies:
+    "@radix-ui/react-slot" "1.5.4"
 
 "@radix-ui/react-radio-group@^1.5.4":
   version "1.5.4"
@@ -861,6 +875,14 @@
     "@radix-ui/react-compose-refs" "1.1.7"
     "@radix-ui/utils" "0.0.5"
 
+"@radix-ui/react-slot@1.5.4":
+  version "1.5.4"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-slot/-/react-slot-1.5.4.tgz#e09227f452571e55dbbdd61f27d6aa6fc7819d0a"
+  integrity sha512-S6syyy1ZBPCbkySPhdIPZ+3KrtQbghub6CE8tqioQr91yp7plc14vmv3tz28JPQrVk1mMxu24ypfFQCT5u1tIg==
+  dependencies:
+    "@radix-ui/react-compose-refs" "1.1.7"
+    "@radix-ui/utils" "0.0.6"
+
 "@radix-ui/react-switch@^1.4.4":
   version "1.4.4"
   resolved "https://registry.npmjs.org/@radix-ui/react-switch/-/react-switch-1.4.4.tgz"
@@ -924,6 +946,15 @@
     "@radix-ui/react-use-layout-effect" "1.1.6"
     "@radix-ui/utils" "0.0.5"
 
+"@radix-ui/react-use-controllable-state@1.3.4":
+  version "1.3.4"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-use-controllable-state/-/react-use-controllable-state-1.3.4.tgz#9902fd1da46e75498a1c862a8989f141ed341c70"
+  integrity sha512-XdX6TtG8LuSpRZ75rYPGA4TYsbzLumT6pmyc7TF3Bv8CroWeYpeYRoVWCx+MzzGn1RHp4h0kV6xkfCVle1zHmw==
+  dependencies:
+    "@radix-ui/react-use-effect-event" "0.0.7"
+    "@radix-ui/react-use-layout-effect" "1.1.6"
+    "@radix-ui/utils" "0.0.6"
+
 "@radix-ui/react-use-effect-event@0.0.7":
   version "0.0.7"
   resolved "https://registry.npmjs.org/@radix-ui/react-use-effect-event/-/react-use-effect-event-0.0.7.tgz"
@@ -948,6 +979,13 @@
   dependencies:
     "@radix-ui/react-use-layout-effect" "1.1.6"
 
+"@radix-ui/react-use-size@1.1.8":
+  version "1.1.8"
+  resolved "https://registry.yarnpkg.com/@radix-ui/react-use-size/-/react-use-size-1.1.8.tgz#87f5405b75890b4d77cfcc97a925a09e60d1a047"
+  integrity sha512-m2AI3hhM5egcAyoMFwkOGpgeUGzpdqbrNPo+dSIaY7sB2XL2UzVkkdGCiYMNmFduc1q2sotfZLxvz+b1QHLj0Q==
+  dependencies:
+    "@radix-ui/react-use-layout-effect" "1.1.6"
+
 "@radix-ui/react-visually-hidden@1.2.16":
   version "1.2.16"
   resolved "https://registry.npmjs.org/@radix-ui/react-visually-hidden/-/react-visually-hidden-1.2.16.tgz"
@@ -959,6 +997,11 @@
   version "0.0.5"
   resolved "https://registry.npmjs.org/@radix-ui/utils/-/utils-0.0.5.tgz"
   integrity sha512-oWD8ir4kwvjnW3Qk6NJLRSYxnzZeQWuLX1uGu5X3RR3IXMoGIGRipKLoVAXpYE0AGjZIs3rIQI/LTjN+7/ZmeA==
+
+"@radix-ui/utils@0.0.6":
+  version "0.0.6"
+  resolved "https://registry.yarnpkg.com/@radix-ui/utils/-/utils-0.0.6.tgz#5f527ce10abb55fba0f644db90307ed9d4ad6dac"
+  integrity sha512-gfiIWTTtCgsc9NdT89uJy7FVFpWQrmDUkhM1sPrT4t3EXuNTUzUH7g2HoLm3VH8IMOFoBCQ6E5bM8UMtIl+vzQ==
 
 "@reduxjs/toolkit@^1.9.0 || 2.x.x":
   version "2.11.2"

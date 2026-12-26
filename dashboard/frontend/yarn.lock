@@ -363,10 +363,10 @@
   resolved "https://registry.npmjs.org/@floating-ui/utils/-/utils-0.2.12.tgz"
   integrity sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==
 
-"@hookform/resolvers@^7.0.13":
-  version "7.0.13"
-  resolved "https://registry.npmjs.org/@hookform/resolvers/-/resolvers-7.0.13.tgz"
-  integrity sha512-iENtifcixV7urLY4uH6icSmqafR5s3yrjjGpqJ9lCtM6tJBS3UM/SfIHaUeLW6lAr3CBa6g36laNQHe+wVHzlA==
+"@hookform/resolvers@^7.0.26":
+  version "7.0.26"
+  resolved "https://registry.yarnpkg.com/@hookform/resolvers/-/resolvers-7.0.26.tgz#554bf7e1e43b070e4903d1a9d68c29f2342d1f92"
+  integrity sha512-vPU1hFNXVy3/5BVYpfSy2qyk0bbH+riBT5aDUcFBkaHpvcwjoLYkX+CGBgPEni4v1j1ARVBvquXRxHZd1twlFw==
   dependencies:
     "@standard-schema/utils" "^0.3.0"
 

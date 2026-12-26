@@ -113,7 +113,7 @@ dev = [
     # Type stubs
     "types-redis>=4.6.0",
     "types-python-dateutil>=2.9.0.20261122",
-    "types-PyYAML>=6.0.12.20261122",
+    "types-PyYAML>=6.0.12.20261226",
 
     # Monitoring (optional)
     "flower>=2.2.0",  # Celery web UI
